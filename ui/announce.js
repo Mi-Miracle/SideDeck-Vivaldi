@@ -1,6 +1,7 @@
 // Анонс стріму в Telegram: назва гри чи фільму + дата й час → постер знаходиться сам →
-// прев'ю поста → «Надіслати». Публікує бот, якого ти додала адміністратором у свій канал.
-/* global SD */
+// прев'ю поста → «Надіслати». Публікує або твій власний акаунт Telegram (через GramJS, як звичайний
+// клієнт), або бот-адміністратор каналу.
+/* global SD, TGUser */
 import { $, h, toast, fill, applyTheme, esc } from './util.js';
 
 const KEY = 'tgAnnounce';
@@ -15,7 +16,7 @@ const VARS = {
   emoji: 'смайл типу', action: '«Граємо в» / «Дивимось фільм»…', title: 'назва', year: 'рік (рядок зникне, якщо року нема)',
   date: '«сьогодні», «завтра» або «у середу, 10 грудня»', time: 'час', note: 'твоя примітка', about: 'короткий опис зі знайденого', link: 'посилання на стрім'
 };
-const CFG_DEFAULTS = { token: '', chat: '', tmdbKey: '', template: DEFAULT_TEMPLATE, links: [], link: '', time: '20:00', silent: false, pin: false, about: false, type: 'game' };
+const CFG_DEFAULTS = { mode: 'user', apiId: '', apiHash: '', me: null, target: null, token: '', chat: '', tmdbKey: '', template: DEFAULT_TEMPLATE, links: [], link: '', time: '20:00', silent: false, pin: false, about: false, type: 'game' };
 const CAPTION_MAX = 1024;
 
 const today = () => { const d = new Date(); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 10); };
@@ -24,6 +25,7 @@ const st = {
   results: [], picked: null, searching: false, searchedFor: '', captionEdited: false, caption: '', sending: false, sent: null
 };
 
+const SESSION_KEY = 'tgUserSession';   // окремо від решти: це повний доступ до акаунту
 const saveCfg = async (patch) => { Object.assign(st.cfg, patch); await chrome.storage.local.set({ [KEY]: st.cfg }); };
 
 // ───────────────────────── Пошук постерів ─────────────────────────
@@ -210,7 +212,7 @@ function tgError(desc) {
 }
 async function tg(method, params = {}, file) {
   const token = (st.cfg.token || '').trim();
-  if (!token) throw new Error('Спочатку додай токен бота в ⚙ Бот і шаблон');
+  if (!token) throw new Error('Спочатку додай токен бота в ⚙ Налаштування');
   const fd = new FormData();
   for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null) fd.append(k, typeof v === 'object' ? JSON.stringify(v) : String(v));
   if (file) fd.append(file.field, file.blob, file.name);
@@ -223,12 +225,68 @@ async function tg(method, params = {}, file) {
 }
 const postLink = (msg) => msg.chat.username ? `https://t.me/${msg.chat.username}/${msg.message_id}` : `https://t.me/c/${String(msg.chat.id).replace(/^-100/, '')}/${msg.message_id}`;
 
+// ───────────────────────── Свій акаунт (GramJS) ─────────────────────────
+let tgLoad = null;
+function loadTG() {
+  if (globalThis.TGUser) return Promise.resolve();
+  if (!tgLoad) tgLoad = new Promise((res, rej) => {
+    const sc = document.createElement('script');
+    sc.src = '../lib/tg-user.js';
+    sc.onload = res;
+    sc.onerror = () => { tgLoad = null; rej(new Error('Не вдалося завантажити модуль Telegram')); };
+    document.head.append(sc);
+  });
+  return tgLoad;
+}
+const USER_ERR = [
+  [/API_ID_INVALID|API_ID_PUBLISHED/, 'Невірні api_id / api_hash — скопіюй їх ще раз з my.telegram.org'],
+  [/PHONE_NUMBER_INVALID/, 'Невірний номер. Пиши у форматі +380…'],
+  [/PHONE_NUMBER_BANNED/, 'Цей номер заблокований у Telegram'],
+  [/PHONE_CODE_INVALID/, 'Невірний код — спробуй ще раз'],
+  [/PHONE_CODE_EXPIRED/, 'Код застарів — почни вхід заново'],
+  [/PASSWORD_HASH_INVALID/, 'Невірний пароль двоетапної перевірки'],
+  [/FLOOD_WAIT_(\d+)|FLOOD/, 'Telegram просить зачекати перед новою спробою'],
+  [/AUTH_KEY_UNREGISTERED|SESSION_REVOKED|USER_DEACTIVATED/, 'Сесію завершено (вихід з пристрою в Telegram) — увійди заново в ⚙'],
+  [/CHAT_WRITE_FORBIDDEN|CHAT_ADMIN_REQUIRED|CHANNEL_PRIVATE/, 'Немає права публікувати в цьому каналі'],
+  [/ENTITY_BOUNDS_INVALID|ENTITY|parse/i, 'Помилка в HTML-розмітці шаблону'],
+  [/MEDIA_CAPTION_TOO_LONG/, 'Підпис задовгий (до 1024 символів)']
+];
+const userErr = (e) => { const m = String(e?.errorMessage || e?.message || e); for (const [re, t] of USER_ERR) if (re.test(m)) return t; return 'Telegram: ' + m; };
+const FATAL = /API_ID|BANNED|FLOOD|EXPIRED|AUTH_USER_CANCEL/;
+
+async function userClient() {
+  const { [SESSION_KEY]: session } = await chrome.storage.local.get(SESSION_KEY);
+  if (!session) throw new Error('Увійди у свій акаунт Telegram у ⚙ Налаштування');
+  await loadTG();
+  try {
+    await TGUser.connect({ apiId: st.cfg.apiId, apiHash: st.cfg.apiHash, session });
+    return TGUser;
+  } catch (e) { throw new Error(userErr(e)); }
+}
+
 async function sendPost() {
   const caption = st.caption;
-  if (!st.cfg.chat.trim()) { toast('Вкажи канал у ⚙ Бот і шаблон', { kind: 'err' }); openCfg(true); return; }
+  if (!ready()) { toast('Спочатку налаштуй, куди публікувати: ⚙ Налаштування', { kind: 'err' }); openCfg(true); return; }
   if (textLen(caption) > (st.picked ? CAPTION_MAX : 4096)) { toast('Текст задовгий для Telegram', { kind: 'err' }); return; }
   st.sending = true; renderPreview();
   try {
+    if (st.cfg.mode === 'user') {
+      const tg = await userClient();
+      let image = null;
+      if (st.picked) {
+        image = st.picked.file || null;
+        if (!image) {
+          const r = await fetch(st.picked.shown || st.picked.img).catch(() => null);
+          if (r && r.ok) image = await r.blob();
+        }
+        if (!image) throw new Error('Не вдалося завантажити картинку — вибери інший постер або свій файл');
+      }
+      const r = await tg.post(st.cfg.target, { html: caption, image, silent: !!st.cfg.silent, pin: !!st.cfg.pin }).catch(e => { throw new Error(userErr(e)); });
+      st.sent = { url: r.url, at: Date.now(), pinErr: r.pinErr ? 'Не вдалося закріпити: ' + userErr(r.pinErr) : '' };
+      await saveCfg({ time: st.time, link: st.link, type: st.type, links: [...new Set([normLink(st.link), ...(st.cfg.links || [])].filter(Boolean))].slice(0, 8) });
+      toast('Анонс опубліковано 🎉', { kind: 'ok', ms: 5000 });
+      return;
+    }
     const base = { chat_id: st.cfg.chat.trim(), parse_mode: 'HTML', disable_notification: st.cfg.silent || undefined };
     let msg;
     if (st.picked) {
@@ -348,7 +406,9 @@ function renderPreview() {
   };
   updateText();
   const opt = (label, key) => h('label', h('input', { type: 'checkbox', checked: !!st.cfg[key], on: { change: e => { saveCfg({ [key]: e.target.checked }); renderPreview(); } } }), label);
-  const chat = st.cfg.chat.trim();
+  const dest = st.cfg.mode === 'user'
+    ? (st.cfg.target ? `Опублікувати в «${st.cfg.target.title}»` : '')
+    : (st.cfg.chat.trim() ? `Надіслати в ${st.cfg.chat.trim()}` : '');
 
   fill($('#preview'),
     h('h3', 'Так виглядатиме пост'),
@@ -358,28 +418,27 @@ function renderPreview() {
         st.captionEdited ? h('button.mini', { title: 'Скинути до шаблону', on: { click: () => { st.captionEdited = false; renderPreview(); } } }, '↺ з шаблону') : null),
       ta, counter),
     h('div.send-opts', opt('без звуку', 'silent'), opt('закріпити', 'pin'), opt('додати опис', 'about')),
-    h('button.btn.primary.send-btn', { disabled: st.sending || !chat || !st.cfg.token, on: { click: sendPost } },
-      st.sending ? 'Надсилаю…' : chat ? `Надіслати в ${chat}` : 'Спочатку налаштуй бота ⚙'),
+    h('button.btn.primary.send-btn', { disabled: st.sending || !ready(), on: { click: sendPost } },
+      st.sending ? 'Надсилаю…' : ready() ? dest : 'Спочатку налаштуй ⚙'),
+    st.cfg.mode === 'user' && st.cfg.me ? h('div.hint', { style: { textAlign: 'center', marginTop: '6px' } }, `від імені ${st.cfg.me.name}`) : null,
     st.sent ? h('div.sent', '✅ Опубліковано: ', h('a', { href: st.sent.url, target: '_blank' }, st.sent.url), st.sent.pinErr ? h('div.hint', st.sent.pinErr) : null) : null
   );
 }
 
 // ───────────────────────── Налаштування бота ─────────────────────────
+function ready() {
+  return st.cfg.mode === 'user' ? !!(st.cfg.me && st.cfg.target) : !!(st.cfg.token && st.cfg.chat.trim());
+}
 function openCfg(force) {
   const box = $('#cfg');
   box.hidden = force ? false : !box.hidden;
   if (!box.hidden) renderCfg();
 }
-function renderCfg() {
-  const c = st.cfg;
+function botSection(c) {
   const token = h('input.inp', { type: 'password', value: c.token, placeholder: '123456789:AA…', spellcheck: false, autocomplete: 'off' });
   token.onchange = () => { saveCfg({ token: token.value.trim() }); renderPreview(); };
   const chat = h('input.inp', { value: c.chat, placeholder: '@мій_канал або -100…', spellcheck: false });
   chat.onchange = () => { saveCfg({ chat: chat.value.trim() }); renderPreview(); };
-  const tmdbKey = h('input.inp', { type: 'password', value: c.tmdbKey, placeholder: 'необов’язково', spellcheck: false });
-  tmdbKey.onchange = () => saveCfg({ tmdbKey: tmdbKey.value.trim() });
-  const tpl = h('textarea.inp', { rows: 7, value: c.template, spellcheck: false, style: { fontFamily: 'ui-monospace, Consolas, monospace', fontSize: '13px' } });
-  tpl.oninput = () => { saveCfg({ template: tpl.value }); st.captionEdited = false; renderPreview(); };
   const out = h('div');
 
   const check = async () => {
@@ -413,7 +472,7 @@ function renderCfg() {
     } catch (e) { fill(out, h('div.md-note.warn', e.message)); }
   };
 
-  fill($('#cfg'),
+  return [
     h('h3', 'Бот і канал'),
     h('ol.hint', { style: { margin: '0 0 12px', paddingLeft: '18px' } },
       h('li', 'У Telegram відкрий ', h('a', { href: 'https://t.me/BotFather', target: '_blank' }, '@BotFather'), ' → /newbot → придумай ім’я → скопіюй токен сюди.'),
@@ -421,7 +480,15 @@ function renderCfg() {
       h('li', 'Натисни «Знайти мої канали» або впиши @назву каналу.')),
     h('div.field', h('label', 'Токен бота'), token, h('div.hint', 'Зберігається лише в цьому браузері й не потрапляє в експорт налаштувань.')),
     h('div.field', h('label', 'Канал'), h('div.row', chat, h('button.btn', { on: { click: findChats } }, 'Знайти мої канали'), h('button.btn', { on: { click: check } }, 'Перевірити'))),
-    out,
+    out];
+}
+
+function commonSection(c) {
+  const tmdbKey = h('input.inp', { type: 'password', value: c.tmdbKey, placeholder: 'необов’язково', spellcheck: false });
+  tmdbKey.onchange = () => saveCfg({ tmdbKey: tmdbKey.value.trim() });
+  const tpl = h('textarea.inp', { rows: 7, value: c.template, spellcheck: false, style: { fontFamily: 'ui-monospace, Consolas, monospace', fontSize: '13px' } });
+  tpl.oninput = () => { saveCfg({ template: tpl.value }); st.captionEdited = false; renderPreview(); };
+  return [
     h('h3', { style: { marginTop: '18px' } }, 'Шаблон поста'),
     h('div.field', tpl,
       h('div.hint.vars', 'Змінні (клік — вставити): ', ...Object.entries(VARS).map(([k, d]) => h('code', { title: d, on: { click: () => {
@@ -433,7 +500,116 @@ function renderCfg() {
     h('h3', { style: { marginTop: '18px' } }, 'Кращі постери фільмів (необов’язково)'),
     h('div.field', tmdbKey, h('div.hint', 'Безкоштовний ключ TMDB дає постери й описи фільмів і серіалів українською: ',
       h('a', { href: 'https://www.themoviedb.org/settings/api', target: '_blank' }, 'themoviedb.org → Settings → API'), '. Без ключа шукаю у Вікіпедії.'))
-  );
+  ];
+}
+
+// вхід у свій акаунт: кроки чекають, поки людина впише номер, код і (якщо є) пароль
+const auth = { step: '', hint: '', err: '', resolve: null, busy: false, targets: null };
+const askStep = (step, hint = '') => new Promise((res) => { Object.assign(auth, { step, hint, resolve: res }); renderCfg(); });
+
+async function startLogin(phone) {
+  const c = st.cfg;
+  if (!/^\d{3,10}$/.test(String(c.apiId).trim()) || String(c.apiHash).trim().length < 20) { toast('Встав api_id (число) і api_hash з my.telegram.org', { kind: 'err' }); return; }
+  if (!/^\+?\d{9,15}$/.test(phone.replace(/[\s()-]/g, ''))) { toast('Номер у форматі +380…', { kind: 'err' }); return; }
+  Object.assign(auth, { busy: true, err: '', step: 'wait' });
+  renderCfg();
+  try {
+    await loadTG();
+    const r = await TGUser.login({ apiId: String(c.apiId).trim(), apiHash: String(c.apiHash).trim() }, {
+      phone: async () => phone.replace(/[\s()-]/g, ''),
+      code: () => askStep('code'),
+      password: (hint) => askStep('password', hint),
+      onError: async (e) => { auth.err = userErr(e); renderCfg(); return FATAL.test(String(e?.errorMessage || e?.message)); }
+    });
+    await chrome.storage.local.set({ [SESSION_KEY]: r.session });
+    await saveCfg({ me: r.me });
+    toast(`Привіт, ${r.me.name}! Тепер вибери канал.`, { kind: 'ok', ms: 5000 });
+    auth.step = ''; auth.err = '';
+    loadTargets();
+  } catch (e) {
+    auth.step = '';
+    if (!auth.err) auth.err = userErr(e);
+  } finally { auth.busy = false; renderCfg(); renderPreview(); }
+}
+
+async function loadTargets() {
+  auth.targets = 'loading'; renderCfg();
+  try { auth.targets = await (await userClient()).postTargets(); }
+  catch (e) { auth.targets = null; auth.err = userErr(e); }
+  renderCfg();
+}
+
+async function userLogout() {
+  try { await loadTG(); await TGUser.logout(); } catch (_) {}
+  await chrome.storage.local.remove(SESSION_KEY);
+  await saveCfg({ me: null, target: null });
+  auth.targets = null;
+  toast('Вийшла з акаунту Telegram у SideDeck');
+  renderCfg(); renderPreview();
+}
+
+function userSection(c) {
+  const apiId = h('input.inp', { value: c.apiId, placeholder: 'api_id (число)', spellcheck: false, autocomplete: 'off' });
+  apiId.onchange = () => saveCfg({ apiId: apiId.value.trim() });
+  const apiHash = h('input.inp', { type: 'password', value: c.apiHash, placeholder: 'api_hash', spellcheck: false, autocomplete: 'off' });
+  apiHash.onchange = () => saveCfg({ apiHash: apiHash.value.trim() });
+  const err = auth.err ? h('div.md-note.warn', auth.err) : null;
+
+  if (c.me) {
+    const t = auth.targets;
+    return [
+      h('h3', 'Мій акаунт Telegram'),
+      h('div.acc', h('div.grow', 'Увійшла як ', h('b', c.me.name), c.me.username ? ` (@${c.me.username})` : ''),
+        h('button.btn', { on: { click: userLogout } }, 'Вийти')),
+      err,
+      h('div.field', { style: { marginTop: '10px' } }, h('label', 'Куди публікувати'),
+        c.target ? h('div.row', h('b.grow', (c.target.broadcast ? '📢 ' : '👥 ') + c.target.title + (c.target.username ? ` · @${c.target.username}` : '')),
+          h('button.btn', { on: { click: loadTargets } }, 'Змінити')) : h('button.btn.primary', { on: { click: loadTargets } }, 'Вибрати канал')),
+      t === 'loading' ? h('div.hint', h('span.spin'), 'Завантажую твої канали…') : null,
+      Array.isArray(t) ? (t.length ? h('div.chatlist', ...t.map(x => h('button.btn' + (c.target && c.target.id === x.id ? '.primary' : ''), {
+        on: { click: () => { saveCfg({ target: x }); auth.targets = null; renderCfg(); renderPreview(); } }
+      }, (x.broadcast ? '📢 ' : '👥 ') + x.title + (x.username ? ` · @${x.username}` : ''))))
+        : h('div.hint', 'Не знайшов каналів, де ти можеш публікувати.')) : null,
+      h('p.hint', 'Пост іде від твого імені, як із Telegram Desktop. Ця сесія — повний доступ до акаунту: вона зберігається лише в цьому браузері. Завершити її можна тут або в Telegram → Налаштування → Пристрої («SideDeck»).')
+    ];
+  }
+
+  const phone = h('input.inp', { type: 'tel', placeholder: '+380…', autocomplete: 'off' });
+  const stepBox = (() => {
+    if (auth.step === 'code' || auth.step === 'password') {
+      const inp = h('input.inp', { type: auth.step === 'password' ? 'password' : 'text', placeholder: auth.step === 'code' ? 'Код із Telegram' : 'Пароль двоетапної перевірки' + (auth.hint ? ` (підказка: ${auth.hint})` : ''), autocomplete: 'one-time-code' });
+      const go = () => { if (!inp.value.trim()) return; const r = auth.resolve; auth.resolve = null; auth.step = 'wait'; auth.err = ''; renderCfg(); r(inp.value.trim()); };
+      inp.onkeydown = (e) => { if (e.key === 'Enter') go(); };
+      setTimeout(() => inp.focus(), 0);
+      return h('div.field', h('label', auth.step === 'code' ? 'Код (прийшов у застосунок Telegram)' : 'Хмарний пароль'),
+        h('div.row', inp, h('button.btn.primary', { on: { click: go } }, 'Далі')));
+    }
+    if (auth.step === 'wait') return h('div.hint', h('span.spin'), 'Зв’язуюсь із Telegram…');
+    return h('div.field', h('label', 'Номер телефону акаунту'), h('div.row', phone,
+      h('button.btn.primary', { on: { click: () => startLogin(phone.value) } }, 'Увійти')));
+  })();
+  phone.onkeydown = (e) => { if (e.key === 'Enter') startLogin(phone.value); };
+
+  return [
+    h('h3', 'Мій акаунт Telegram'),
+    h('ol.hint', { style: { margin: '0 0 12px', paddingLeft: '18px' } },
+      h('li', 'Відкрий ', h('a', { href: 'https://my.telegram.org/apps', target: '_blank' }, 'my.telegram.org'), ', увійди своїм номером → API development tools.'),
+      h('li', 'Створи застосунок: будь-яка назва (наприклад, SideDeck), платформа Desktop. Скопіюй сюди api_id і api_hash.'),
+      h('li', 'Впиши номер і натисни «Увійти» — код прийде в Telegram, як при вході на новому пристрої.')),
+    h('div.when', h('div.field', h('label', 'api_id'), apiId), h('div.field', h('label', 'api_hash'), apiHash)),
+    err,
+    stepBox,
+    h('p.hint', 'Номер, код і пароль ідуть напряму в Telegram. SideDeck зберігає лише сесію — у цьому браузері.')
+  ];
+}
+
+function renderCfg() {
+  const c = st.cfg;
+  const modes = h('div.field', h('label', 'Від кого публікувати'), h('div.types',
+    ...[['user', '👤 Від мого акаунту'], ['bot', '🤖 Через бота']].map(([id, l]) => h('button.chip' + (c.mode === id ? '.sel' : ''), {
+      on: { click: () => { saveCfg({ mode: id }); renderCfg(); renderPreview(); } }
+    }, l))));
+  fill($('#cfg'), modes, ...(c.mode === 'user' ? userSection(c) : botSection(c)), ...commonSection(c));
 }
 
 async function init() {
@@ -449,7 +625,7 @@ async function init() {
   renderForm();
   renderResults();
   renderPreview();
-  if (!st.cfg.token || !st.cfg.chat) openCfg(true);
+  if (!ready()) openCfg(true);
   $('#title').focus();
 }
 init();

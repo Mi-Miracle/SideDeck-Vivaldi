@@ -45,7 +45,9 @@ Telegram, WhatsApp, Discord, Instagram, Gmail, YouTube, Twitch, Slack і буд�
 
 ## Анонс у Telegram
 Кнопка SideDeck → **📣 Анонс у Telegram** (або `Alt+Shift+A`).
-1. Один раз: ⚙ Бот і шаблон → токен бота від @BotFather, бот — адміністратор каналу з правом публікувати.
+1. Один раз: ⚙ Налаштування → «Від мого акаунту»: api_id і api_hash з [my.telegram.org](https://my.telegram.org/apps),
+   номер телефону і код із Telegram → вибрати канал. Пост іде від твого імені, як із Telegram Desktop.
+   Або «Через бота»: токен від @BotFather, бот — адміністратор каналу.
 2. Вибираєш тип (гра, фільм, серіал, інше), пишеш назву, дату й час → «Знайти постер».
    Постери шукаються у Steam, Вікіпедії, Apple TV і (з безкоштовним ключем) TMDB. Можна свій файл або Ctrl+V.
 3. Прев'ю показує пост як у Telegram, текст можна правити. «Надіслати» — і пост у каналі.
@@ -70,3 +72,7 @@ Telegram, WhatsApp, Discord, Instagram, Gmail, YouTube, Twitch, Slack і буд�
 Старий SideDeck у Chrome: ⚙ → Інше → **Експорт**. Тут: налаштування → Інше → **Імпорт**.
 Вхід у Twitch після переносу потрібно зробити ще раз.
 Якщо ти входив через власний застосунок Twitch, Redirect URL лишається тим самим.
+
+## Збірка модуля Telegram
+`lib/tg-user.js` — зібраний [GramJS](https://github.com/gram-js/gramjs) (MIT) для входу у свій акаунт.
+Перезібрати: `cd tools/tg-build && npm install && npm run build`.

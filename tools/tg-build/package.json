@@ -1,0 +1,8 @@
+{
+  "name": "sidedeck-tg-build",
+  "private": true,
+  "description": "Збирає lib/tg-user.js (GramJS для входу у свій акаунт Telegram). npm install && npm run build",
+  "scripts": { "build": "node build.mjs" },
+  "dependencies": { "telegram": "2.26.22", "buffer": "^6.0.3", "big-integer": "^1.6.52", "path-browserify": "^1.0.1" },
+  "devDependencies": { "esbuild": "^0.24.0" }
+}
