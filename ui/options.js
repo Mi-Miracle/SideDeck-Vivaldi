@@ -145,23 +145,34 @@ async function paneTwitch() {
 
 // ───────── Звуки (як в Opera GX)
 let actx = null;
-async function testPlay(ev, pack) {
+// Налаштування сайту — так само, як рахує фон (background/bg.js → siteConf)
+function siteConf(so, key) {
+  const own = so.sites[key];
+  const preset = SDSFX.SITES[key];
+  if (key === '*') return { on: !!so.siteOther.on, tone: so.siteOther.tone || 'chime' };
+  return { on: own ? own.on !== false : true, tone: (own && own.tone) || (preset && preset.tone) || 'chime' };
+}
+// key: подія ('tabOpen') або сайт ('site:web.telegram.org', 'site:*')
+async function testPlay(key, { pack, tone } = {}) {
   actx = actx || new AudioContext();
   const s = app.settings;
-  const vol = ev === 'mention' ? s.twitch.soundVolume : (ev === 'key' || ev === 'click') ? s.sounds.pageVolume : s.sounds.volume;
+  const so = s.sounds;
+  const ev = key.startsWith('site:') ? 'site' : key;
+  const vol = ev === 'mention' ? s.twitch.soundVolume : (ev === 'key' || ev === 'click') ? so.pageVolume : so.volume;
   const { sfxCustom = {} } = await chrome.storage.local.get('sfxCustom');
-  const cu = sfxCustom[ev];
-  if (cu && !pack) {
+  const cu = sfxCustom[key];
+  if (cu && !pack && tone === undefined) {
     try { SDSFX.playBuffer(actx, await actx.decodeAudioData(SDSFX.dataToBuf(cu.data)), vol); }
     catch (_) { toast('Не вдалося відтворити цей файл', { kind: 'err' }); }
     return;
   }
-  if (ev === 'key') { 'sd'.split('').forEach((k, i) => setTimeout(() => SDSFX.play(actx, 'key', pack || s.sounds.pack, vol, k), i * 110)); return; }
-  SDSFX.play(actx, ev, pack || s.sounds.pack, vol, ev === 'key' ? 'a' : undefined);
+  if (tone === undefined) tone = ev === 'site' ? siteConf(so, key.slice(5)).tone : (so.pick[ev] || '');
+  if (ev === 'key') { 'sd'.split('').forEach((k, i) => setTimeout(() => SDSFX.play(actx, 'key', pack || so.pack, vol, k), i * 110)); return; }
+  SDSFX.play(actx, ev, pack || so.pack, vol, undefined, tone);
 }
 
 const MAX_SFX = 1024 * 1024;
-async function pickCustom(ev) {
+async function pickCustom(key) {
   const f = h('input', { type: 'file', accept: 'audio/*,.mp3,.wav,.ogg,.m4a' });
   f.onchange = async () => {
     const file = f.files[0];
@@ -171,19 +182,46 @@ async function pickCustom(ev) {
     try { actx = actx || new AudioContext(); await actx.decodeAudioData(SDSFX.dataToBuf(data)); }
     catch (_) { toast('Браузер не розуміє цей формат. Спробуй MP3, WAV або OGG.', { kind: 'err', ms: 6000 }); return; }
     const { sfxCustom = {} } = await chrome.storage.local.get('sfxCustom');
-    sfxCustom[ev] = { id: ev + '-' + Date.now().toString(36), name: file.name, data };
+    sfxCustom[key] = { id: key + '-' + Date.now().toString(36), name: file.name, data };
     await chrome.storage.local.set({ sfxCustom });
     toast(`Свій звук: ${file.name}`, { kind: 'ok' });
     render();
-    testPlay(ev);
+    testPlay(key);
   };
   f.click();
 }
-async function dropCustom(ev) {
+async function dropCustom(key) {
   const { sfxCustom = {} } = await chrome.storage.local.get('sfxCustom');
-  delete sfxCustom[ev];
+  delete sfxCustom[key];
   await chrome.storage.local.set({ sfxCustom });
   render();
+}
+
+// дозвіл на сайти просимо саме в момент кліку
+async function askSitesPerm(what) {
+  if (await chrome.permissions.contains({ origins: ['<all_urls>'] })) return true;
+  const ok = await chrome.permissions.request({ origins: ['<all_urls>'] }).catch(() => false);
+  if (!ok) toast(`Без дозволу на сайти ${what} не працюватиме`, { kind: 'err', ms: 6000 });
+  return ok;
+}
+
+function toneSelect(value, onPick, { packLabel = 'Звук набору' } = {}) {
+  const sel = h('select.tone-sel', { title: 'Який звук грати' },
+    packLabel ? h('option', { value: '' }, packLabel) : null,
+    ...Object.entries(SDSFX.TONES).map(([id, t]) => h('option', { value: id }, t.name)));
+  sel.value = value || '';
+  sel.onchange = () => onPick(sel.value);
+  return sel;
+}
+
+function sfxRow({ key, label, sub, on, onToggle, tone, onTone, custom, noTone, packLabel }) {
+  return h('div.sfx-row',
+    h('span.sw', h('input', { type: 'checkbox', checked: on, on: { change: e => onToggle(e.target.checked) } }), h('i')),
+    h('div.grow', h('div', label), custom ? h('div.hint', '🎵 ' + custom.name) : sub ? h('div.hint', sub) : null),
+    noTone || custom ? null : toneSelect(tone, onTone, { packLabel }),
+    h('button.mini', { title: 'Прослухати', on: { click: () => testPlay(key) } }, '▶'),
+    h('button.mini', { title: 'Свій звук (MP3, WAV, OGG, до 1 МБ)', on: { click: () => pickCustom(key) } }, '📁'),
+    custom ? h('button.mini', { title: 'Повернути стандартний', on: { click: () => dropCustom(key) } }, '✕') : null);
 }
 
 async function paneSounds() {
@@ -194,35 +232,64 @@ async function paneSounds() {
 
   const setEv = (ev) => async (v) => {
     if (ev === 'mention') return setTw({ sound: v });
-    if (v && (ev === 'key' || ev === 'click') && !pagePerm) {
-      // дозвіл на сайти просимо саме зараз, поки триває клік
-      const ok = await chrome.permissions.request({ origins: ['<all_urls>'] }).catch(() => false);
-      if (!ok) { toast('Без дозволу на сайти звуки друку й кліків не працюють', { kind: 'err', ms: 6000 }); render(); return; }
-    }
+    if (v && (ev === 'key' || ev === 'click') && !(await askSitesPerm('звук друку й кліків'))) { render(); return; }
     await setSnd({ ev: { [ev]: v } });
   };
-  const evRow = (ev) => {
-    const meta = SDSFX.EVENTS[ev];
-    const on = ev === 'mention' ? s.twitch.sound : !!so.ev[ev];
-    const cu = sfxCustom[ev];
-    return h('div.sfx-row',
-      h('span.sw', h('input', { type: 'checkbox', checked: on, on: { change: e => setEv(ev)(e.target.checked) } }), h('i')),
-      h('div.grow', h('div', meta.name), cu ? h('div.hint', '🎵 ' + cu.name) : null),
-      h('button.mini', { title: 'Прослухати', on: { click: () => testPlay(ev) } }, '▶'),
-      h('button.mini', { title: 'Свій звук (MP3, WAV, OGG, до 1 МБ)', on: { click: () => pickCustom(ev) } }, '📁'),
-      cu ? h('button.mini', { title: 'Повернути стандартний', on: { click: () => dropCustom(ev) } }, '✕') : null);
-  };
+  const evRow = (ev) => sfxRow({
+    key: ev, label: SDSFX.EVENTS[ev].name,
+    on: ev === 'mention' ? s.twitch.sound : !!so.ev[ev], onToggle: setEv(ev),
+    tone: so.pick[ev] || '', onTone: (t) => { setSnd({ pick: { [ev]: t } }); testPlay(ev, { tone: t }); },
+    custom: sfxCustom[ev], noTone: ev === 'key' || ev === 'click',
+    packLabel: ev === 'mention' ? 'Класичний дзвіночок' : 'Звук набору'
+  });
   const group = (g) => Object.keys(SDSFX.EVENTS).filter(ev => SDSFX.EVENTS[ev].group === g).map(evRow);
+
+  // сайти: відомі + додані вручну + «інші»
+  const keys = [...new Set([...Object.keys(SDSFX.SITES), ...Object.keys(so.sites)])];
+  const setSite = (key, patch) => key === '*' ? setSnd({ siteOther: patch }) : setSnd({ sites: { [key]: { ...siteConf(so, key), ...patch } } });
+  const siteRow = (key) => {
+    const c = siteConf(so, key);
+    const preset = SDSFX.SITES[key];
+    return sfxRow({
+      key: 'site:' + key, label: key === '*' ? 'Інші сайти' : preset ? preset.name : key,
+      sub: key === '*' ? 'Будь-який інший сайт із лічильником у заголовку' : key,
+      on: c.on, onToggle: (v) => setSite(key, { on: v }),
+      tone: c.tone, onTone: (t) => { setSite(key, { tone: t }); testPlay('site:' + key, { tone: t }); },
+      custom: sfxCustom['site:' + key], packLabel: null
+    });
+  };
+  const addInp = h('input.inp', { placeholder: 'адреса сайту, напр. vk.com або app.element.io', spellcheck: false });
+  const addSite = () => {
+    let v = addInp.value.trim().toLowerCase();
+    try { v = new URL(v.includes('://') ? v : 'https://' + v).hostname; } catch (_) { v = ''; }
+    if (!v) { toast('Не схоже на адресу сайту', { kind: 'err' }); return; }
+    v = SDSFX.siteKey(v) || v;
+    setSnd({ sites: { [v]: { on: true, tone: so.siteOther.tone || 'chime' } } });
+  };
+  addInp.onkeydown = (e) => { if (e.key === 'Enter') addSite(); };
 
   return [
     sect('Звуки браузера'),
     tog('Увімкнути звуки', so.enabled, v => setSnd({ enabled: v }),
-      'Як в Opera GX: вкладки, завантаження, сповіщення Twitch. У самому Vivaldi звуків немає, тож їх грає SideDeck.'),
+      'Як в Opera GX: вкладки, завантаження, сповіщення сайтів і Twitch. У самому Vivaldi звуків немає, тож їх грає SideDeck.'),
     h('div.field', h('label.lbl', 'Набір звуків'), h('div.chips',
       ...Object.entries(SDSFX.PACKS).map(([id, p]) => h('button.chip' + (so.pack === id ? '.sel' : ''), {
-        on: { click: () => { setSnd({ pack: id }); testPlay('tabOpen', id); setTimeout(() => testPlay('notify', id), 380); } }
+        on: { click: () => { setSnd({ pack: id }); testPlay('tabOpen', { pack: id, tone: '' }); setTimeout(() => testPlay('notify', { pack: id, tone: '' }), 380); } }
       }, p.name)))),
     range('Гучність', Math.round(so.volume * 100), 0, 100, 5, '%', v => setSnd({ volume: v / 100 })),
+    h('p.hint', 'Для кожної події можна вибрати окремий звук у списку праворуч або поставити свій файл (📁).'),
+
+    sect('Сповіщення сайтів'),
+    tog('Звук, коли на сайті нове повідомлення', !!so.ev.site, v => setSnd({ ev: { site: v } }),
+      'SideDeck помічає, коли росте лічильник у назві вкладки: «(3) WhatsApp», «Вхідні (2) — Gmail». Працює для вкладок; у веб-панелях Vivaldi може не спрацювати.'),
+    so.ev.site ? tog('Ловити й системні сповіщення сайтів', !!so.siteApi && pagePerm, async v => {
+      if (v && !(await askSitesPerm('перехоплення сповіщень'))) { render(); return; }
+      setSnd({ siteApi: v });
+    }, 'Для сайтів без лічильника в назві (наприклад, Telegram Web, коли вкладка в фоні). Потрібен дозвіл на сайти; сповіщення в Vivaldi для сайту мають бути дозволені. Вміст повідомлень SideDeck не читає.') : null,
+    ...(so.ev.site ? [...keys.map(siteRow), siteRow('*'),
+      h('div.row', { style: { gap: '8px', marginTop: '6px' } }, addInp, h('button.btn', { on: { click: addSite } }, 'Додати сайт')),
+      h('p.hint', 'Порада: щоб не було двох звуків, вимкни власний звук сповіщень у налаштуваннях самого сайту (наприклад, Telegram → Налаштування → Сповіщення → Звук).')] : []),
+
     sect('Вкладки і завантаження'),
     ...group('browser'),
     sect('Twitch'),
@@ -232,7 +299,7 @@ async function paneSounds() {
     ...group('page'),
     range('Гучність на сайтах', Math.round(so.pageVolume * 100), 0, 100, 5, '%', v => setSnd({ pageVolume: v / 100 })),
     h('p.hint', 'Працює в полях вводу на сайтах (і в чаті Twitch). Адресний рядок і меню самого Vivaldi розширенню недоступні, тому там тихо. Для цього SideDeck попросить дозвіл на всі сайти: скрипт лише слухає натискання і нічого зі сторінок не читає.'),
-    pagePerm ? h('p.hint', h('a', { href: '#', on: { click: async (e) => { e.preventDefault(); await chrome.permissions.remove({ origins: ['<all_urls>'] }); await setSnd({ ev: { key: false, click: false } }); toast('Дозвіл на сайти забрано'); } } }, 'Забрати дозвіл на сайти')) : null
+    pagePerm ? h('p.hint', h('a', { href: '#', on: { click: async (e) => { e.preventDefault(); await chrome.permissions.remove({ origins: ['<all_urls>'] }); await setSnd({ ev: { key: false, click: false }, siteApi: false }); toast('Дозвіл на сайти забрано'); } } }, 'Забрати дозвіл на сайти')) : null
   ];
 }
 
@@ -318,8 +385,11 @@ async function paneOther() {
   };
   return [
     ...(await updateBlock()),
+    sect('Анонс у Telegram'),
+    h('p.hint', 'Пишеш назву гри чи фільму й час, SideDeck сам знаходить постер, а бот публікує пост у твій канал.'),
+    h('div.row', h('a.btn.primary', { href: chrome.runtime.getURL('ui/announce.html'), target: '_blank' }, '📣 Відкрити анонс'), h('span.hint', 'або Alt+Shift+A, або кнопка в вікні SideDeck')),
     sect('Гарячі клавіші'),
-    h('p.hint', 'Alt+Shift+P — картинка в картинці для відео на сторінці. У чаті Twitch (режим модератора, наведи на повідомлення): T — наступне покарання, W — попередження, D — видалити, B — бан, U — розбан, R — відповісти, P — закріпити, I — картка.'),
+    h('p.hint', 'Alt+Shift+P — картинка в картинці для відео на сторінці. Alt+Shift+A — анонс у Telegram. У чаті Twitch (режим модератора, наведи на повідомлення): T — наступне покарання, W — попередження, D — видалити, B — бан, U — розбан, R — відповісти, P — закріпити, I — картка.'),
     h('p.hint', h('a', { href: '#', on: { click: (e) => { e.preventDefault(); chrome.tabs.create({ url: 'chrome://extensions/shortcuts' }); } } }, 'Змінити клавіші розширення')),
     sect('Резервна копія'),
     h('p.hint', 'Імпорт приймає і файл зі старого SideDeck для Chrome.'),

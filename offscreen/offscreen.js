@@ -18,11 +18,11 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
     if (!m.customData) { respond({ need: true }); return false; }
     c.decodeAudioData(SDSFX.dataToBuf(m.customData)).then(
       (buf) => { bufs.set(m.customId, buf); SDSFX.playBuffer(c, buf, m.volume); respond({ ok: true }); },
-      () => { SDSFX.play(c, m.ev, m.pack, m.volume); respond({ ok: false }); }
+      () => { SDSFX.play(c, m.ev, m.pack, m.volume, undefined, m.tone); respond({ ok: false }); }
     );
     return true;
   }
-  SDSFX.play(c, m.ev, m.pack, m.volume);
+  SDSFX.play(c, m.ev, m.pack, m.volume, undefined, m.tone);
   respond({ ok: true });
   return false;
 });

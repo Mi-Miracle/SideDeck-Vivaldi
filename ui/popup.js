@@ -46,7 +46,8 @@ function renderQuick() {
     tog('Автозбір дропів', tw.autoDrops !== false, v => setTw({ autoDrops: v })),
     h('div.row.pop-actions',
       h('button.btn', { title: 'Винести відео з поточної вкладки в окреме вікно (Alt+Shift+P)', on: { click: pipNow } }, icon('pip'), ' Відео у вікні'),
-      h('button.btn', { on: { click: () => openSettings() } }, icon('gear'), ' Налаштування'))
+      h('button.btn', { on: { click: () => openSettings() } }, icon('gear'), ' Налаштування')),
+    h('button.btn.primary.block', { style: { marginTop: '8px' }, title: 'Пост в Telegram-канал з постером гри чи фільму (Alt+Shift+A)', on: { click: () => { chrome.tabs.create({ url: chrome.runtime.getURL('ui/announce.html') }); window.close(); } } }, '📣 Анонс у Telegram')
   );
 }
 

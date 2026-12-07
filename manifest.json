@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "SideDeck — Twitch для Vivaldi",
   "short_name": "SideDeck",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Інструменти модератора в рідному чаті Twitch: свайпи, мод-панель, згадки зі звуком, закреслені видалені повідомлення, автозбір балів і дропів.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnUTgO5kWn0DI9ip7B6hKhoQ7520SUSGyJHo0csxMoilHgYNL7ThM+cLYzY3EZ63VN0Smyu85665DVHsyr0q33g2Rk65lSTZDV95d+GyfmlI6kFO1AKCAA8+8C44SSER4APoBYp/M5otRokO+mFxL9vA0l23Gv/3xg79EivlRm7zxpYCkpNYI4HP9x3JnIuoV97/+viRAnzk8AkjBwzOQoxCzmGYG713IUJgC5PpiY4qZd5nt/l8m7YHf4S77Gg+DFW/A18k3EVmzvcr8UJ1Wr1NIXY7RJqD5g7iboJyzBTqsmKGi2bOV+CZcz+HxrDsf+wuOSYvk0ET7CSpYTCyvuwIDAQAB",
   "minimum_chrome_version": "116",
@@ -25,7 +25,16 @@
     "https://*.twitch.tv/*",
     "https://static-cdn.jtvnw.net/*",
     "https://twitchtokengenerator.com/*",
-    "https://raw.githubusercontent.com/*"
+    "https://raw.githubusercontent.com/*",
+    "https://api.telegram.org/*",
+    "https://store.steampowered.com/*",
+    "https://*.steamstatic.com/*",
+    "https://*.wikipedia.org/*",
+    "https://upload.wikimedia.org/*",
+    "https://itunes.apple.com/*",
+    "https://*.mzstatic.com/*",
+    "https://api.themoviedb.org/*",
+    "https://image.tmdb.org/*"
   ],
   "background": {
     "service_worker": "background/bg.js"
@@ -82,6 +91,12 @@
         "default": "Alt+Shift+P"
       },
       "description": "Картинка в картинці для відео на сторінці"
+    },
+    "announce": {
+      "suggested_key": {
+        "default": "Alt+Shift+A"
+      },
+      "description": "Анонс стріму в Telegram"
     }
   }
 }

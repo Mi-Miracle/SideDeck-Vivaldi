@@ -1,7 +1,7 @@
 // SideDeck для Vivaldi — service worker.
 // Бічна панель, групи вкладок і месенджери тепер вбудовані у Vivaldi, тож тут лишилось тільки те,
 // чого у браузера немає: вхід у Twitch, модерація через Helix, сповіщення, автозбір балів і дропів.
-importScripts('../lib/defaults.js', 'eventsub.js');
+importScripts('../lib/defaults.js', '../lib/sounds.js', 'eventsub.js');
 
 // ───────────────────────── Вхід у Twitch ─────────────────────────
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -165,31 +165,47 @@ async function ensureOffscreen() {
 }
 
 const sfxLast = {};
-async function sfx(ev, { force = false } = {}) {
+// Налаштування сповіщень конкретного сайту: { key, on, tone }. key — для свого звуку ('site:<key>')
+function siteConf(so, host) {
+  const preset = SDSFX.siteKey(host);
+  const key = preset || host;
+  const own = so.sites[key];
+  if (own) return { key, on: own.on !== false, tone: own.tone || (preset && SDSFX.SITES[preset].tone) || 'chime' };
+  if (preset) return { key, on: true, tone: SDSFX.SITES[preset].tone };
+  return { key: '*', on: !!so.siteOther.on, tone: so.siteOther.tone || 'chime' };
+}
+
+async function sfx(ev, { force = false, host = '', tone = '' } = {}) {
   const now = Date.now();
   // перемикання вкладки одразу після відкриття/закриття не озвучуємо — інакше два звуки поспіль
   if (ev === 'tabSwitch' && now - (sfxLast.tabOC || 0) < 300) return;
   if (ev === 'tabOpen' || ev === 'tabClose') sfxLast.tabOC = now;
-  if (!force && now - (sfxLast[ev] || 0) < 70) return;
-  sfxLast[ev] = now;
+  const gap = ev === 'site' ? 4000 : 70;   // сайт часто шле кілька сповіщень підряд — граємо один раз
+  const lastKey = ev === 'site' ? 'site:' + host : ev;
+  if (!force && now - (sfxLast[lastKey] || 0) < gap) return;
+  sfxLast[lastKey] = now;
   if (!force && ev !== 'mention') {
     const { quietUntil = 0 } = await chrome.storage.session.get('quietUntil').catch(() => ({}));
     if (now < quietUntil) return;   // старт браузера: Vivaldi відновлює вкладки — не тріщимо
   }
   const s = await SD.loadSettings();
   const so = s.sounds;
-  let volume;
+  let volume = so.volume;
+  let customKey = ev;
+  tone = tone || so.pick[ev] || '';
   if (ev === 'mention') {
     if (!force && !s.twitch.sound) return;
     volume = s.twitch.soundVolume;
-  } else {
-    if (!force && (!so.enabled || !so.ev[ev])) return;
-    volume = so.volume;
-  }
+  } else if (ev === 'site') {
+    const sc = siteConf(so, host);
+    if (!force && (!so.enabled || !so.ev.site || !sc.on)) return;
+    tone = sc.tone;
+    customKey = 'site:' + sc.key;
+  } else if (!force && (!so.enabled || !so.ev[ev])) return;
   const { sfxCustom = {} } = await chrome.storage.local.get('sfxCustom');
-  const cu = sfxCustom[ev];
+  const cu = sfxCustom[customKey];
   await ensureOffscreen();
-  const msg = { type: 'sfx', ev, pack: so.pack, volume, customId: cu ? cu.id : null };
+  const msg = { type: 'sfx', ev, pack: so.pack, tone, volume, customId: cu ? cu.id : null };
   const r = await chrome.runtime.sendMessage(msg).catch(() => null);
   if (r && r.need && cu) await chrome.runtime.sendMessage({ ...msg, customData: cu.data }).catch(() => {});
 }
@@ -200,20 +216,47 @@ chrome.tabs.onRemoved.addListener((id, info) => { if (!info.isWindowClosing) sfx
 chrome.tabs.onActivated.addListener(() => sfx('tabSwitch'));
 chrome.downloads.onChanged.addListener((d) => { if (d.state && d.state.current === 'complete') sfx('download'); });
 
-// Звуки друку й кліків на сайтах: окремий content script, лише коли увімкнено і є дозвіл на сайти
-const PAGE_SFX = { id: 'sd-sfx', matches: ['<all_urls>'], js: ['lib/defaults.js', 'lib/sounds.js', 'content/sfx.js'], runAt: 'document_start', allFrames: true, persistAcrossSessions: true };
+// Сповіщення сайтів №1: лічильник у заголовку вкладки — «(3) WhatsApp», «Inbox (2) - Gmail».
+// Працює без жодних дозволів на сайти. Звук — коли число зростає.
+const hostOf = (url) => { try { return new URL(url).hostname; } catch (_) { return ''; } };
+const titleCount = (t) => { const m = /[([](\d{1,4})\+?[)\]]/.exec(t || ''); return m ? Number(m[1]) : 0; };
+chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
+  if (info.title === undefined || !/^https?:/.test(tab.url || '')) return;
+  const n = titleCount(info.title);
+  const h = hostOf(tab.url);
+  const key = 'tc:' + tabId;
+  const prev = (await chrome.storage.session.get(key))[key];   // { h, n }
+  await chrome.storage.session.set({ [key]: { h, n } });
+  // перший заголовок сайту у вкладці — лише запам'ятовуємо, щоб не дзвонити при відкритті
+  if (prev && prev.h === h && n > prev.n) sfx('site', { host: h });
+});
+chrome.tabs.onRemoved.addListener((tabId) => { chrome.storage.session.remove('tc:' + tabId).catch(() => {}); });
+
+// Скрипти на всіх сайтах (лише з дозволом на сайти): звуки друку й кліків і
+// сповіщення сайтів №2 — перехоплення Notification, щоб звучало навіть без лічильника в заголовку.
+const PAGE_SCRIPTS = [
+  { want: (so) => so.ev.key || so.ev.click,
+    script: { id: 'sd-sfx', matches: ['<all_urls>'], js: ['lib/defaults.js', 'lib/sounds.js', 'content/sfx.js'], runAt: 'document_start', allFrames: true, persistAcrossSessions: true } },
+  { want: (so) => so.ev.site && so.siteApi,
+    script: { id: 'sd-notify-main', matches: ['<all_urls>'], js: ['content/notify-main.js'], runAt: 'document_start', world: 'MAIN', allFrames: false, persistAcrossSessions: true } },
+  { want: (so) => so.ev.site && so.siteApi,
+    script: { id: 'sd-notify', matches: ['<all_urls>'], js: ['content/notify.js'], runAt: 'document_start', allFrames: false, persistAcrossSessions: true } }
+];
 async function syncPageSfx() {
   const so = (await SD.loadSettings()).sounds;
-  const want = so.enabled && (so.ev.key || so.ev.click) && await chrome.permissions.contains({ origins: ['<all_urls>'] });
-  const ex = await chrome.scripting.getRegisteredContentScripts({ ids: [PAGE_SFX.id] }).catch(() => []);
-  if (want && !ex.length) {
-    await chrome.scripting.registerContentScripts([PAGE_SFX]).catch(() => {});
-    // уже відкриті вкладки — одразу, без перезавантаження
+  const perm = await chrome.permissions.contains({ origins: ['<all_urls>'] });
+  const ex = new Set((await chrome.scripting.getRegisteredContentScripts().catch(() => [])).map(x => x.id));
+  const added = [];
+  for (const { want, script } of PAGE_SCRIPTS) {
+    const on = !!(so.enabled && perm && want(so));
+    if (on && !ex.has(script.id)) { await chrome.scripting.registerContentScripts([script]).catch(() => {}); added.push(script); }
+    else if (!on && ex.has(script.id)) await chrome.scripting.unregisterContentScripts({ ids: [script.id] }).catch(() => {});
+  }
+  // уже відкриті вкладки — одразу, без перезавантаження
+  if (added.length) {
     for (const t of await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] })) {
-      chrome.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, files: PAGE_SFX.js }).catch(() => {});
+      for (const sc of added) chrome.scripting.executeScript({ target: { tabId: t.id, allFrames: sc.allFrames }, files: sc.js, world: sc.world || 'ISOLATED' }).catch(() => {});
     }
-  } else if (!want && ex.length) {
-    await chrome.scripting.unregisterContentScripts({ ids: [PAGE_SFX.id] }).catch(() => {});
   }
 }
 chrome.permissions.onAdded.addListener(syncPageSfx);
@@ -373,7 +416,8 @@ const handlers = {
   twitchLogout: () => twitchLogout(),
   redirectUrl: () => chrome.identity.getRedirectURL(),
   testSound: () => ding(true),
-  sfxTest: (m) => sfx(m.ev, { force: true }),
+  sfxTest: (m) => sfx(m.ev, { force: true, host: m.host || '' }),
+  siteNotify: (m, sender) => { const u = sender.tab?.url || sender.url; if (u) sfx('site', { host: hostOf(u) }); },
   updCheck: () => updCheck(),
   mentionDing: (m) => { ding(false); petEvent(m.kind || 'mention', m.text || 'Тебе згадали в чаті! 👀'); },
   petPing: () => markActivity(),
@@ -415,6 +459,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 chrome.commands.onCommand.addListener(async (cmd) => {
   const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   if (cmd === 'pip' && tab) pip(tab.id).catch(() => {});
+  if (cmd === 'announce') chrome.tabs.create({ url: chrome.runtime.getURL('ui/announce.html') });
 });
 
 chrome.storage.onChanged.addListener((ch, area) => {

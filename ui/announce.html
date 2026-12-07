@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <title>Анонс у Telegram — SideDeck</title>
+  <link rel="icon" href="../icons/32.png">
+  <link rel="stylesheet" href="base.css">
+  <link rel="stylesheet" href="pages.css">
+  <link rel="stylesheet" href="announce.css">
+</head>
+<body class="announce">
+  <div class="an-wrap">
+    <header class="an-head">
+      <h1>📣 Анонс у Telegram</h1>
+      <div class="grow"></div>
+      <button id="cfg-btn" class="btn">⚙ Бот і шаблон</button>
+    </header>
+    <section id="cfg" class="an-card" hidden></section>
+    <div class="an-grid">
+      <div class="an-main">
+        <section class="an-card" id="form"></section>
+        <section class="an-card" id="results"></section>
+      </div>
+      <section class="an-side">
+        <div class="an-card" id="preview"></div>
+      </section>
+    </div>
+  </div>
+  <div id="toast"></div>
+  <script src="../lib/defaults.js"></script>
+  <script type="module" src="announce.js"></script>
+</body>
+</html>
