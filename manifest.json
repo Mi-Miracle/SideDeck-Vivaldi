@@ -1,0 +1,81 @@
+{
+  "manifest_version": 3,
+  "name": "SideDeck — Twitch для Vivaldi",
+  "short_name": "SideDeck",
+  "version": "2.0.0",
+  "description": "Інструменти модератора в рідному чаті Twitch: свайпи, мод-панель, згадки зі звуком, закреслені видалені повідомлення, автозбір балів і дропів.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnUTgO5kWn0DI9ip7B6hKhoQ7520SUSGyJHo0csxMoilHgYNL7ThM+cLYzY3EZ63VN0Smyu85665DVHsyr0q33g2Rk65lSTZDV95d+GyfmlI6kFO1AKCAA8+8C44SSER4APoBYp/M5otRokO+mFxL9vA0l23Gv/3xg79EivlRm7zxpYCkpNYI4HP9x3JnIuoV97/+viRAnzk8AkjBwzOQoxCzmGYG713IUJgC5PpiY4qZd5nt/l8m7YHf4S77Gg+DFW/A18k3EVmzvcr8UJ1Wr1NIXY7RJqD5g7iboJyzBTqsmKGi2bOV+CZcz+HxrDsf+wuOSYvk0ET7CSpYTCyvuwIDAQAB",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "storage",
+    "tabs",
+    "identity",
+    "scripting",
+    "offscreen",
+    "alarms",
+    "notifications",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "https://*.twitch.tv/*",
+    "https://static-cdn.jtvnw.net/*",
+    "https://twitchtokengenerator.com/*"
+  ],
+  "background": {
+    "service_worker": "background/bg.js"
+  },
+  "action": {
+    "default_title": "SideDeck",
+    "default_popup": "ui/popup.html",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png"
+    }
+  },
+  "options_ui": {
+    "page": "ui/options.html",
+    "open_in_tab": true
+  },
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.twitch.tv/*",
+        "https://dashboard.twitch.tv/*"
+      ],
+      "js": [
+        "content/twitch-main.js"
+      ],
+      "run_at": "document_idle",
+      "world": "MAIN",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://www.twitch.tv/*",
+        "https://dashboard.twitch.tv/*"
+      ],
+      "js": [
+        "lib/defaults.js",
+        "content/twitch.js",
+        "content/points.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "commands": {
+    "pip": {
+      "suggested_key": {
+        "default": "Alt+Shift+P"
+      },
+      "description": "Картинка в картинці для відео на сторінці"
+    }
+  }
+}

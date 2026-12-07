@@ -1,0 +1,47 @@
+/* Розмітка спливного вікна і сторінки налаштувань (спільні стилі — у base.css). */
+body { user-select: text; }
+a { color: var(--accent); }
+.iconbtn { width: 34px; height: 34px; border: 0; border-radius: 10px; background: transparent; color: var(--muted); display: grid; place-items: center; }
+.iconbtn:hover { background: var(--bg3); color: var(--text); }
+.iconbtn .ic { width: 20px; height: 20px; }
+.btn .ic { width: 16px; height: 16px; vertical-align: -3px; }
+#toast { left: 50%; right: auto; bottom: 16px; transform: translate(-50%, 20px); max-width: 90vw; }
+#toast.show { transform: translate(-50%, 0); }
+#pet-bubble.show { opacity: 1; transform: none; }
+
+/* ───── спливне вікно ───── */
+body.popup { width: 330px; min-height: 120px; padding: 22px 14px 14px; }
+.pop-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.pop-title { font-weight: 700; font-size: 15px; }
+.popup #pet-bubble { position: static; display: none; max-width: none; margin: 0 0 8px; border-radius: 12px; }
+.popup #pet-bubble.show { display: block; }
+.popup .toggle { padding: 6px 0; }
+.popup h3.sect { margin: 10px 0 6px; }
+.pop-actions { gap: 8px; margin-top: 10px; }
+.pop-actions .btn { flex: 1; padding: 7px 8px; font-size: 12.5px; }
+#stats { margin-top: 10px; text-align: center; }
+.live-row { display: flex; align-items: center; gap: 9px; width: 100%; padding: 6px; border: 0; border-radius: 10px; background: transparent; text-align: left; }
+.live-row:hover { background: var(--bg3); }
+.live-row img { width: 30px; height: 30px; border-radius: 50%; box-shadow: 0 0 0 2px #e91916; }
+.live-row .grow { display: flex; flex-direction: column; min-width: 0; }
+.live-row .grow > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.live-row .viewers { color: #ff5c5c; font-size: 12px; white-space: nowrap; }
+#live { max-height: 230px; overflow-y: auto; }
+
+/* ───── сторінка налаштувань ───── */
+body.options { min-height: 100vh; padding: 28px 20px 60px; font-size: 14px; }
+.opt-wrap { max-width: 720px; margin: 0 auto; }
+.opt-head { display: flex; align-items: center; gap: 14px; margin-bottom: 14px; }
+.opt-head h1 { margin: 0 0 2px; font-size: 22px; }
+.opt-head .ver { font-size: 12px; color: var(--muted); font-weight: 400; }
+.options .pet, .options .pet svg { width: 56px; height: 56px; }
+.options #pet-bubble { left: max(84px, calc(50% - 280px)) !important; top: 78px !important; }
+.options .set-nav { position: sticky; top: 0; z-index: 3; background: var(--bg); padding: 10px 0; margin-bottom: 6px; border-bottom: 1px solid var(--line); }
+.options main { background: var(--bg2); border: 1px solid var(--line); border-radius: 14px; padding: 6px 22px 22px; }
+.options .inp { width: 100%; }
+.step { display: flex; gap: 14px; padding: 14px 0; border-bottom: 1px solid var(--line); }
+.step:last-child { border-bottom: 0; }
+.step-n { flex: none; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: var(--a20); color: var(--accent); font-weight: 700; }
+.step .hint { margin: 6px 0 0; }
+.url-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.u-name { width: 110px; flex: none; color: var(--muted); }
