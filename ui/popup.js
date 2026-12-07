@@ -41,6 +41,7 @@ function renderQuick() {
   fill($('#quick'),
     tog('Інструменти в чаті Twitch', tw.enhanceNative, v => setTw({ enhanceNative: v })),
     tog('Звук при згадці', tw.sound, v => setTw({ sound: v })),
+    tog('Звуки браузера', app.settings.sounds.enabled, v => SD.saveSettings({ sounds: { enabled: v } })),
     tog('Автозбір балів', tw.autoClaim, v => setTw({ autoClaim: v })),
     tog('Автозбір дропів', tw.autoDrops !== false, v => setTw({ autoDrops: v })),
     h('div.row.pop-actions',

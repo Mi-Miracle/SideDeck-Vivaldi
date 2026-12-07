@@ -25,6 +25,7 @@ const ES = (() => {
       const item = { kind: 'follow', ch: ev.broadcaster_user_login, bid: ev.broadcaster_user_id, login: ev.user_login, name: ev.user_name, uid: ev.user_id, at: Date.parse(ev.followed_at) || Date.now() };
       await feedPush(item);
       if (typeof petEvent === 'function') petEvent('follow', `Новий фоловер у #${item.ch}: ${item.name} 👀`);
+      if (typeof sfx === 'function') sfx('notify');
       const s = await SD.loadSettings();
       if (s.twitch.followNotify) {
         let age = '';

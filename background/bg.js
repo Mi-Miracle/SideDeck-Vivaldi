@@ -151,23 +151,131 @@ chrome.tabs.onActivated.addListener(markActivity);
 chrome.windows.onFocusChanged.addListener((w) => { if (w !== chrome.windows.WINDOW_ID_NONE) markActivity(); });
 chrome.tabs.onUpdated.addListener((id, info) => { if (info.status === 'loading') markActivity(); });
 
-// ───────────────────────── Звук згадки в чаті ─────────────────────────
+// ───────────────────────── Звуки (як в Opera GX) ─────────────────────────
+// Service worker не вміє грати звук, тож грає offscreen-документ (offscreen/offscreen.js + lib/sounds.js).
 let offP = null;
 async function ensureOffscreen() {
   if (!offP) {
     offP = (async () => {
       if (await chrome.offscreen.hasDocument()) return;
-      await chrome.offscreen.createDocument({ url: 'offscreen/offscreen.html', reasons: ['AUDIO_PLAYBACK'], justification: 'Звукове сповіщення про згадку в чаті' });
+      await chrome.offscreen.createDocument({ url: 'offscreen/offscreen.html', reasons: ['AUDIO_PLAYBACK'], justification: 'Звуки SideDeck: вкладки, завантаження, сповіщення, згадки в чаті' });
     })().catch(() => {}).finally(() => setTimeout(() => { offP = null; }, 0));
   }
   return offP;
 }
-async function ding(force = false) {
+
+const sfxLast = {};
+async function sfx(ev, { force = false } = {}) {
+  const now = Date.now();
+  // перемикання вкладки одразу після відкриття/закриття не озвучуємо — інакше два звуки поспіль
+  if (ev === 'tabSwitch' && now - (sfxLast.tabOC || 0) < 300) return;
+  if (ev === 'tabOpen' || ev === 'tabClose') sfxLast.tabOC = now;
+  if (!force && now - (sfxLast[ev] || 0) < 70) return;
+  sfxLast[ev] = now;
+  if (!force && ev !== 'mention') {
+    const { quietUntil = 0 } = await chrome.storage.session.get('quietUntil').catch(() => ({}));
+    if (now < quietUntil) return;   // старт браузера: Vivaldi відновлює вкладки — не тріщимо
+  }
   const s = await SD.loadSettings();
-  if (!force && !s.twitch.sound) return;
+  const so = s.sounds;
+  let volume;
+  if (ev === 'mention') {
+    if (!force && !s.twitch.sound) return;
+    volume = s.twitch.soundVolume;
+  } else {
+    if (!force && (!so.enabled || !so.ev[ev])) return;
+    volume = so.volume;
+  }
+  const { sfxCustom = {} } = await chrome.storage.local.get('sfxCustom');
+  const cu = sfxCustom[ev];
   await ensureOffscreen();
-  chrome.runtime.sendMessage({ type: 'ding', volume: s.twitch.soundVolume }).catch(() => {});
+  const msg = { type: 'sfx', ev, pack: so.pack, volume, customId: cu ? cu.id : null };
+  const r = await chrome.runtime.sendMessage(msg).catch(() => null);
+  if (r && r.need && cu) await chrome.runtime.sendMessage({ ...msg, customData: cu.data }).catch(() => {});
 }
+const ding = (force = false) => sfx('mention', { force });
+
+chrome.tabs.onCreated.addListener(() => sfx('tabOpen'));
+chrome.tabs.onRemoved.addListener((id, info) => { if (!info.isWindowClosing) sfx('tabClose'); });
+chrome.tabs.onActivated.addListener(() => sfx('tabSwitch'));
+chrome.downloads.onChanged.addListener((d) => { if (d.state && d.state.current === 'complete') sfx('download'); });
+
+// Звуки друку й кліків на сайтах: окремий content script, лише коли увімкнено і є дозвіл на сайти
+const PAGE_SFX = { id: 'sd-sfx', matches: ['<all_urls>'], js: ['lib/defaults.js', 'lib/sounds.js', 'content/sfx.js'], runAt: 'document_start', allFrames: true, persistAcrossSessions: true };
+async function syncPageSfx() {
+  const so = (await SD.loadSettings()).sounds;
+  const want = so.enabled && (so.ev.key || so.ev.click) && await chrome.permissions.contains({ origins: ['<all_urls>'] });
+  const ex = await chrome.scripting.getRegisteredContentScripts({ ids: [PAGE_SFX.id] }).catch(() => []);
+  if (want && !ex.length) {
+    await chrome.scripting.registerContentScripts([PAGE_SFX]).catch(() => {});
+    // уже відкриті вкладки — одразу, без перезавантаження
+    for (const t of await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] })) {
+      chrome.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, files: PAGE_SFX.js }).catch(() => {});
+    }
+  } else if (!want && ex.length) {
+    await chrome.scripting.unregisterContentScripts({ ids: [PAGE_SFX.id] }).catch(() => {});
+  }
+}
+chrome.permissions.onAdded.addListener(syncPageSfx);
+chrome.permissions.onRemoved.addListener(syncPageSfx);
+
+// ───────────────────────── Автооновлення з GitHub ─────────────────────────
+// Папка розширення — клон репозиторію. Завдання Windows (updater/install.cmd) робить git pull,
+// а тут ми помічаємо, що на диску вже нова версія, і перезапускаємо розширення.
+const REPO = 'Mi-Miracle/SideDeck-Vivaldi';
+function vcmp(a, b) {
+  const pa = String(a).split('.').map(Number), pb = String(b).split('.').map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d > 0 ? 1 : -1;
+  }
+  return 0;
+}
+const diskVersion = () => fetch(chrome.runtime.getURL('manifest.json') + '?t=' + Date.now(), { cache: 'no-store' }).then(r => r.json()).then(m => m.version);
+async function updCheck() {
+  const cur = chrome.runtime.getManifest().version;
+  const st = { cur, checkedAt: Date.now() };
+  try { st.disk = await diskVersion(); } catch (e) { st.diskErr = String(e.message || e); }
+  try {
+    const r = await fetch(`https://raw.githubusercontent.com/${REPO}/main/manifest.json?t=${Date.now()}`, { cache: 'no-store' });
+    if (!r.ok) throw new Error('GitHub ' + r.status);
+    st.remote = (await r.json()).version;
+  } catch (e) { st.remoteErr = String(e.message || e); }
+  const { upd: prev = {} } = await chrome.storage.local.get('upd');
+  if (st.remote && vcmp(st.remote, st.disk || cur) > 0) st.behindSince = prev.remote === st.remote && prev.behindSince ? prev.behindSince : Date.now();
+  await chrome.storage.local.set({ upd: st });
+
+  const s = await SD.loadSettings();
+  if (st.disk && vcmp(st.disk, cur) > 0 && s.update.autoReload) {
+    // даємо git дописати решту файлів і перевіряємо ще раз
+    await sleep(15000);
+    if (vcmp(await diskVersion().catch(() => cur), cur) > 0) {
+      await chrome.storage.local.set({ updFrom: cur });
+      chrome.runtime.reload();
+    }
+  }
+  return st;
+}
+async function updAnnounce() {
+  const { updFrom } = await chrome.storage.local.get('updFrom');
+  if (!updFrom) return;
+  await chrome.storage.local.remove('updFrom');
+  const v = chrome.runtime.getManifest().version;
+  if (updFrom === v) return;
+  const tw = await chrome.tabs.query({ url: ['https://www.twitch.tv/*', 'https://dashboard.twitch.tv/*'] });
+  chrome.notifications.create('upd|' + Date.now(), {
+    type: 'basic', iconUrl: 'icons/128.png',
+    title: `SideDeck оновлено: ${updFrom} → ${v}`,
+    message: tw.length ? 'Щоб нова версія запрацювала в чаті, онови вкладки Twitch.' : 'Нова версія вже працює.',
+    buttons: tw.length ? [{ title: 'Оновити вкладки Twitch' }] : [], silent: true
+  });
+  petEvent('update', `Я оновився до ${v}! ✨`);
+}
+chrome.notifications.onButtonClicked.addListener(async (id, i) => {
+  if (!id.startsWith('upd|') || i !== 0) return;
+  for (const t of await chrome.tabs.query({ url: ['https://www.twitch.tv/*', 'https://dashboard.twitch.tv/*'] })) chrome.tabs.reload(t.id);
+  chrome.notifications.clear(id);
+});
 
 // ───────────────────────── Картинка в картинці ─────────────────────────
 async function pip(tabId) {
@@ -233,6 +341,7 @@ async function liveTick() {
   if (prev.length || (await chrome.storage.session.get('liveInit')).liveInit) {
     for (const st of live.filter(x => !had.has(x.login)).slice(0, 3)) {
       petEvent('live', `${st.name} в ефірі! 📺`);
+      sfx('notify');
       const opts = { type: 'basic', iconUrl: st.avatar || 'icons/128.png', title: `${st.name} в ефірі!`, message: `${st.game || ''}${st.title ? ' — ' + st.title : ''}`.slice(0, 180), silent: false };
       chrome.notifications.create('live:' + st.login, opts, () => {
         if (chrome.runtime.lastError) chrome.notifications.create('live:' + st.login, { ...opts, iconUrl: 'icons/128.png' });
@@ -246,8 +355,14 @@ chrome.notifications.onClicked.addListener((id) => {
   chrome.notifications.clear(id);
 });
 
-chrome.alarms.create('sd-live', { periodInMinutes: 2 });
-chrome.alarms.onAlarm.addListener((al) => { if (al.name === 'sd-live') liveTick(); });
+// створюємо будильник лише якщо його ще нема: повторне create при кожному пробудженні worker'а скидає таймер
+const alarm = (name, periodInMinutes, delayInMinutes) => chrome.alarms.get(name).then(a => { if (!a) chrome.alarms.create(name, { periodInMinutes, delayInMinutes }); });
+alarm('sd-live', 2);
+alarm('sd-upd', 5, 1);
+chrome.alarms.onAlarm.addListener((al) => {
+  if (al.name === 'sd-live') liveTick();
+  if (al.name === 'sd-upd') updCheck();
+});
 
 // ───────────────────────── Повідомлення ─────────────────────────
 const handlers = {
@@ -258,6 +373,8 @@ const handlers = {
   twitchLogout: () => twitchLogout(),
   redirectUrl: () => chrome.identity.getRedirectURL(),
   testSound: () => ding(true),
+  sfxTest: (m) => sfx(m.ev, { force: true }),
+  updCheck: () => updCheck(),
   mentionDing: (m) => { ding(false); petEvent(m.kind || 'mention', m.text || 'Тебе згадали в чаті! 👀'); },
   petPing: () => markActivity(),
   helix: (m) => helixReq(m.req),
@@ -272,6 +389,7 @@ const handlers = {
     pointsStats.claims = (pointsStats.claims || 0) + 1;
     pointsStats.last = Date.now();
     await chrome.storage.local.set({ pointsStats });
+    sfx('points');
   },
   async dropClaimed(m) {
     const { dropStats = { claims: 0 } } = await chrome.storage.local.get('dropStats');
@@ -279,6 +397,7 @@ const handlers = {
     dropStats.last = Date.now();
     await chrome.storage.local.set({ dropStats });
     petEvent('drop', m.name ? `Дроп отримано: ${m.name} 🎁` : 'Дроп отримано 🎁');
+    sfx('notify');
     chrome.notifications.create('drop|' + Date.now(), { type: 'basic', iconUrl: 'icons/128.png', title: 'Twitch Drop отримано', message: m.name || 'Новий дроп в інвентарі', silent: true });
   },
   async autoClaimEnabled() { return (await SD.loadSettings()).twitch.autoClaim; }
@@ -300,13 +419,21 @@ chrome.commands.onCommand.addListener(async (cmd) => {
 
 chrome.storage.onChanged.addListener((ch, area) => {
   if (area === 'local' && ch.settings && ch.settings.newValue?.twitch?.keepAwake !== ch.settings.oldValue?.twitch?.keepAwake) keepAwakeAll();
+  if (area === 'local' && ch.settings && JSON.stringify(ch.settings.newValue?.sounds) !== JSON.stringify(ch.settings.oldValue?.sounds)) syncPageSfx();
 });
 
 chrome.runtime.onInstalled.addListener(async ({ reason }) => {
   const { settings } = await chrome.storage.local.get('settings');
   if (!settings) await chrome.storage.local.set({ settings: SD.DEFAULTS });
   keepAwakeAll();
+  syncPageSfx();
+  updAnnounce();
   // перший запуск — одразу відкриваємо налаштування з інструкцією для Vivaldi
   if (reason === 'install') chrome.runtime.openOptionsPage();
 });
-chrome.runtime.onStartup.addListener(keepAwakeAll);
+chrome.runtime.onStartup.addListener(() => {
+  chrome.storage.session.set({ quietUntil: Date.now() + 8000 }).catch(() => {});
+  keepAwakeAll();
+  syncPageSfx();
+  updCheck();
+});

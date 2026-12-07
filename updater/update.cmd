@@ -1,0 +1,5 @@
+@echo off
+chcp 65001 >nul
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0update.ps1"
+type "%~dp0update.log" 2>nul
+pause

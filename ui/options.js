@@ -1,13 +1,14 @@
 // Сторінка налаштувань SideDeck для Vivaldi: перехід з Chrome, Twitch, вигляд, інше.
-/* global SD */
+/* global SD, SDSFX */
 import { $, h, send, toast, icon, fill, applyTheme } from './util.js';
 import { Pet, PET_COLORS } from './pet.js';
 
 const app = { settings: null, tab: (location.hash.slice(1) || 'vivaldi') };
-const TABS = [['vivaldi', 'Vivaldi'], ['twitch', 'Twitch'], ['look', 'Вигляд'], ['other', 'Інше']];
+const TABS = [['vivaldi', 'Vivaldi'], ['twitch', 'Twitch'], ['sounds', 'Звуки'], ['look', 'Вигляд'], ['other', 'Інше']];
 
 const set = (patch) => SD.saveSettings(patch);
 const setTw = (patch) => SD.saveSettings({ twitch: patch });
+const setSnd = (patch) => SD.saveSettings({ sounds: patch });
 const sw = (checked, fn) => h('span.sw', h('input', { type: 'checkbox', checked, on: { change: e => fn(e.target.checked) } }), h('i'));
 const tog = (label, checked, fn, hint) => h('div', h('label.toggle', h('span', label), sw(checked, fn)), hint ? h('div.hint.tog-hint', hint) : null);
 const range = (label, val, min, max, step, unit, fn) => {
@@ -142,6 +143,99 @@ async function paneTwitch() {
   ];
 }
 
+// ───────── Звуки (як в Opera GX)
+let actx = null;
+async function testPlay(ev, pack) {
+  actx = actx || new AudioContext();
+  const s = app.settings;
+  const vol = ev === 'mention' ? s.twitch.soundVolume : (ev === 'key' || ev === 'click') ? s.sounds.pageVolume : s.sounds.volume;
+  const { sfxCustom = {} } = await chrome.storage.local.get('sfxCustom');
+  const cu = sfxCustom[ev];
+  if (cu && !pack) {
+    try { SDSFX.playBuffer(actx, await actx.decodeAudioData(SDSFX.dataToBuf(cu.data)), vol); }
+    catch (_) { toast('Не вдалося відтворити цей файл', { kind: 'err' }); }
+    return;
+  }
+  if (ev === 'key') { 'sd'.split('').forEach((k, i) => setTimeout(() => SDSFX.play(actx, 'key', pack || s.sounds.pack, vol, k), i * 110)); return; }
+  SDSFX.play(actx, ev, pack || s.sounds.pack, vol, ev === 'key' ? 'a' : undefined);
+}
+
+const MAX_SFX = 1024 * 1024;
+async function pickCustom(ev) {
+  const f = h('input', { type: 'file', accept: 'audio/*,.mp3,.wav,.ogg,.m4a' });
+  f.onchange = async () => {
+    const file = f.files[0];
+    if (!file) return;
+    if (file.size > MAX_SFX) { toast('Файл завеликий — до 1 МБ (короткий звук на 1–2 секунди)', { kind: 'err', ms: 6000 }); return; }
+    const data = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(file); });
+    try { actx = actx || new AudioContext(); await actx.decodeAudioData(SDSFX.dataToBuf(data)); }
+    catch (_) { toast('Браузер не розуміє цей формат. Спробуй MP3, WAV або OGG.', { kind: 'err', ms: 6000 }); return; }
+    const { sfxCustom = {} } = await chrome.storage.local.get('sfxCustom');
+    sfxCustom[ev] = { id: ev + '-' + Date.now().toString(36), name: file.name, data };
+    await chrome.storage.local.set({ sfxCustom });
+    toast(`Свій звук: ${file.name}`, { kind: 'ok' });
+    render();
+    testPlay(ev);
+  };
+  f.click();
+}
+async function dropCustom(ev) {
+  const { sfxCustom = {} } = await chrome.storage.local.get('sfxCustom');
+  delete sfxCustom[ev];
+  await chrome.storage.local.set({ sfxCustom });
+  render();
+}
+
+async function paneSounds() {
+  const s = app.settings;
+  const so = s.sounds;
+  const { sfxCustom = {} } = await chrome.storage.local.get('sfxCustom');
+  const pagePerm = await chrome.permissions.contains({ origins: ['<all_urls>'] });
+
+  const setEv = (ev) => async (v) => {
+    if (ev === 'mention') return setTw({ sound: v });
+    if (v && (ev === 'key' || ev === 'click') && !pagePerm) {
+      // дозвіл на сайти просимо саме зараз, поки триває клік
+      const ok = await chrome.permissions.request({ origins: ['<all_urls>'] }).catch(() => false);
+      if (!ok) { toast('Без дозволу на сайти звуки друку й кліків не працюють', { kind: 'err', ms: 6000 }); render(); return; }
+    }
+    await setSnd({ ev: { [ev]: v } });
+  };
+  const evRow = (ev) => {
+    const meta = SDSFX.EVENTS[ev];
+    const on = ev === 'mention' ? s.twitch.sound : !!so.ev[ev];
+    const cu = sfxCustom[ev];
+    return h('div.sfx-row',
+      h('span.sw', h('input', { type: 'checkbox', checked: on, on: { change: e => setEv(ev)(e.target.checked) } }), h('i')),
+      h('div.grow', h('div', meta.name), cu ? h('div.hint', '🎵 ' + cu.name) : null),
+      h('button.mini', { title: 'Прослухати', on: { click: () => testPlay(ev) } }, '▶'),
+      h('button.mini', { title: 'Свій звук (MP3, WAV, OGG, до 1 МБ)', on: { click: () => pickCustom(ev) } }, '📁'),
+      cu ? h('button.mini', { title: 'Повернути стандартний', on: { click: () => dropCustom(ev) } }, '✕') : null);
+  };
+  const group = (g) => Object.keys(SDSFX.EVENTS).filter(ev => SDSFX.EVENTS[ev].group === g).map(evRow);
+
+  return [
+    sect('Звуки браузера'),
+    tog('Увімкнути звуки', so.enabled, v => setSnd({ enabled: v }),
+      'Як в Opera GX: вкладки, завантаження, сповіщення Twitch. У самому Vivaldi звуків немає, тож їх грає SideDeck.'),
+    h('div.field', h('label.lbl', 'Набір звуків'), h('div.chips',
+      ...Object.entries(SDSFX.PACKS).map(([id, p]) => h('button.chip' + (so.pack === id ? '.sel' : ''), {
+        on: { click: () => { setSnd({ pack: id }); testPlay('tabOpen', id); setTimeout(() => testPlay('notify', id), 380); } }
+      }, p.name)))),
+    range('Гучність', Math.round(so.volume * 100), 0, 100, 5, '%', v => setSnd({ volume: v / 100 })),
+    sect('Вкладки і завантаження'),
+    ...group('browser'),
+    sect('Twitch'),
+    ...group('twitch'),
+    h('p.hint', 'Гучність згадки — у вкладці Twitch.'),
+    sect('Друк і кліки на сайтах'),
+    ...group('page'),
+    range('Гучність на сайтах', Math.round(so.pageVolume * 100), 0, 100, 5, '%', v => setSnd({ pageVolume: v / 100 })),
+    h('p.hint', 'Працює в полях вводу на сайтах (і в чаті Twitch). Адресний рядок і меню самого Vivaldi розширенню недоступні, тому там тихо. Для цього SideDeck попросить дозвіл на всі сайти: скрипт лише слухає натискання і нічого зі сторінок не читає.'),
+    pagePerm ? h('p.hint', h('a', { href: '#', on: { click: async (e) => { e.preventDefault(); await chrome.permissions.remove({ origins: ['<all_urls>'] }); await setSnd({ ev: { key: false, click: false } }); toast('Дозвіл на сайти забрано'); } } }, 'Забрати дозвіл на сайти')) : null
+  ];
+}
+
 // ───────── Вигляд (мод-панель у чаті і котик)
 function paneLook() {
   const s = app.settings;
@@ -168,8 +262,37 @@ function paneLook() {
 }
 
 // ───────── Інше
-const KEEP = ['theme', 'customAccent', 'glow', 'animations', 'pet', 'twitch'];
-function paneOther() {
+const KEEP = ['theme', 'customAccent', 'glow', 'animations', 'pet', 'twitch', 'sounds', 'update'];
+const REPO_URL = 'https://github.com/Mi-Miracle/SideDeck-Vivaldi';
+async function updateBlock() {
+  const { upd } = await chrome.storage.local.get('upd');
+  const cur = chrome.runtime.getManifest().version;
+  const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? 'щойно' : m < 60 ? `${m} хв тому` : `${Math.round(m / 60)} год тому`; };
+  const stuck = upd && upd.behindSince && Date.now() - upd.behindSince > 90 * 60000;
+  const check = h('button.btn', 'Перевірити зараз');
+  check.onclick = async () => {
+    check.disabled = true; check.textContent = 'Перевіряю…';
+    try { await send('updCheck'); } catch (e) { toast(e.message, { kind: 'err' }); }
+    render();
+  };
+  return [
+    sect('Оновлення'),
+    h('div.upd-grid',
+      h('span', 'Працює зараз'), h('b', cur),
+      h('span', 'На диску'), h('b', upd?.disk || '—'),
+      h('span', 'На GitHub'), h('b', upd?.remote || (upd?.remoteErr ? 'недоступно' : '—'))),
+    upd ? h('p.hint', `Перевірено ${ago(upd.checkedAt)}. Розширення саме перевіряє раз на 5 хвилин.`) : null,
+    stuck ? h('div.md-note.warn', 'На GitHub є новіша версія, а на диску досі стара. Схоже, оновлювач на ПК не запущений: відкрий папку розширення → updater → install.cmd.') : null,
+    tog('Перезапускати SideDeck, щойно підтягнулась нова версія', s0().update.autoReload, v => set({ update: { autoReload: v } }),
+      'Оновлювач (завдання Windows) раз на 30 хвилин і при вході в систему робить git pull у папці розширення. Далі SideDeck бачить нову версію на диску й перезапускається сам.'),
+    h('div.row', { style: { flexWrap: 'wrap' } }, check,
+      h('a.btn', { href: REPO_URL, target: '_blank' }, 'Репозиторій на GitHub'),
+      h('a.btn', { href: REPO_URL + '/commits/main', target: '_blank' }, 'Що нового'))
+  ];
+}
+const s0 = () => app.settings;
+
+async function paneOther() {
   const exportBtn = h('button.btn', { on: { click: async () => {
     const { settings } = await chrome.storage.local.get('settings');
     const blob = new Blob([JSON.stringify(settings || SD.DEFAULTS, null, 2)], { type: 'application/json' });
@@ -194,6 +317,7 @@ function paneOther() {
     toast('Налаштування скинуто');
   };
   return [
+    ...(await updateBlock()),
     sect('Гарячі клавіші'),
     h('p.hint', 'Alt+Shift+P — картинка в картинці для відео на сторінці. У чаті Twitch (режим модератора, наведи на повідомлення): T — наступне покарання, W — попередження, D — видалити, B — бан, U — розбан, R — відповісти, P — закріпити, I — картка.'),
     h('p.hint', h('a', { href: '#', on: { click: (e) => { e.preventDefault(); chrome.tabs.create({ url: 'chrome://extensions/shortcuts' }); } } }, 'Змінити клавіші розширення')),
@@ -211,7 +335,7 @@ async function render() {
     on: { click: () => { app.tab = id; history.replaceState(null, '', '#' + id); render(); scrollTo(0, 0); } }
   }, l)));
   const keep = scrollY;
-  const kids = app.tab === 'twitch' ? await paneTwitch() : app.tab === 'look' ? paneLook() : app.tab === 'other' ? paneOther() : paneVivaldi();
+  const kids = app.tab === 'twitch' ? await paneTwitch() : app.tab === 'look' ? paneLook() : app.tab === 'other' ? await paneOther() : app.tab === 'sounds' ? await paneSounds() : paneVivaldi();
   fill($('#body'), kids);
   scrollTo(0, keep);
   app.pet?.render();
@@ -228,7 +352,7 @@ async function init() {
   await render();
   app.pet = new Pet(app, $('#pet'), () => {});
   chrome.storage.onChanged.addListener((ch, area) => {
-    if (area === 'local' && (ch.settings || ch.twitchAuth) && !typing()) render();
+    if (area === 'local' && (ch.settings || ch.twitchAuth || ch.upd) && !typing()) render();
   });
   addEventListener('hashchange', () => { app.tab = location.hash.slice(1) || 'vivaldi'; render(); });
 }
