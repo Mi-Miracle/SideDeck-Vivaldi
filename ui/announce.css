@@ -54,3 +54,17 @@ body.announce { min-height: 100vh; padding: 24px 20px 60px; font-size: 14px; }
 .chatlist { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
 .chatlist .btn { text-align: left; }
 .search-row .btn { white-space: nowrap; }
+
+/* перетягування постера */
+body.dropping::after {
+  content: 'Відпусти — і це буде постер 🖼'; position: fixed; inset: 12px; z-index: 50; display: grid; place-items: center;
+  border: 3px dashed var(--accent); border-radius: 18px; background: color-mix(in srgb, var(--bg) 82%, transparent);
+  color: var(--text); font: 700 22px "Segoe UI", system-ui, sans-serif; pointer-events: none;
+}
+.tpl-chips .chip { font-size: 12.5px; padding: 4px 10px; }
+select.inp { color-scheme: dark; cursor: pointer; }
+.light select.inp { color-scheme: light; }
+.site-row { display: flex; align-items: flex-start; gap: 10px; padding: 8px; border-radius: 10px; }
+.site-row:hover { background: var(--bg3); }
+.site-row .sw { margin-top: 2px; }
+.site-row .chip { font-size: 11.5px; padding: 2px 8px; }

@@ -1,8 +1,8 @@
 // Анонс стріму в Telegram: назва гри чи фільму + дата й час → постер знаходиться сам →
 // прев'ю поста → «Надіслати». Публікує або твій власний акаунт Telegram (через GramJS, як звичайний
 // клієнт), або бот-адміністратор каналу.
-/* global SD, TGUser */
-import { $, h, toast, fill, applyTheme, esc } from './util.js';
+/* global SD, TGUser, SDSites */
+import { $, h, toast, fill, applyTheme, esc, send } from './util.js';
 
 const KEY = 'tgAnnounce';
 const TYPES = {
@@ -11,12 +11,19 @@ const TYPES = {
   series: { name: '📺 Серіал', emoji: '📺', action: 'Дивимось серіал' },
   other:  { name: '✨ Інше',   emoji: '✨', action: 'Стрім:' }
 };
-const DEFAULT_TEMPLATE = '{emoji} <b>{action} «{title}»</b> ({year})\n\n🗓 {date} о {time}\n{note}\n\n🔴 Приєднуйтесь: {link}';
+const OLD_DEFAULT = '{emoji} <b>{action} «{title}»</b> ({year})\n\n🗓 {date} о {time}\n{note}\n\n🔴 Приєднуйтесь: {link}';
+// Вбудовані шаблони: їх можна правити (і скинути назад), а поруч — створювати свої
+const BUILTIN_TPL = [
+  { id: 'game', name: 'Гра', type: 'game', builtin: true, text: '🎮 <b>Граємо в «{title}»</b> ({year})\n\n🗓 {date} о {time}\n{note}\n\n🔴 Приєднуйтесь: {link}' },
+  { id: 'movie', name: 'Кіно', type: 'movie', builtin: true, text: '🎬 <b>Кіновечір: «{title}»</b> ({year})\n\n<i>{about}</i>\n\n🍿 {date} о {time} дивимось разом\n{note}\n\n🔴 Приєднуйтесь: {link}' },
+  { id: 'series', name: 'Серіал', type: 'series', builtin: true, text: '📺 <b>Серіал «{title}»</b> ({year})\n\n🗓 {date} о {time} — дивимось нову серію\n{note}\n\n🔴 Приєднуйтесь: {link}' },
+  { id: 'other', name: 'Інше', type: 'other', builtin: true, text: '✨ <b>{title}</b>\n\n🗓 {date} о {time}\n{note}\n\n🔴 Приєднуйтесь: {link}' }
+];
 const VARS = {
   emoji: 'смайл типу', action: '«Граємо в» / «Дивимось фільм»…', title: 'назва', year: 'рік (рядок зникне, якщо року нема)',
   date: '«сьогодні», «завтра» або «у середу, 10 грудня»', time: 'час', note: 'твоя примітка', about: 'короткий опис зі знайденого', link: 'посилання на стрім'
 };
-const CFG_DEFAULTS = { mode: 'user', apiId: '', apiHash: '', me: null, target: null, token: '', chat: '', tmdbKey: '', template: DEFAULT_TEMPLATE, links: [], link: '', time: '20:00', silent: false, pin: false, about: false, type: 'game' };
+const CFG_DEFAULTS = { mode: 'user', apiId: '', apiHash: '', me: null, target: null, token: '', chat: '', tmdbKey: '', templates: null, tplFor: {}, sites: null, links: [], link: '', time: '20:00', silent: false, pin: false, about: false, type: 'game' };
 const CAPTION_MAX = 1024;
 
 const today = () => { const d = new Date(); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 10); };
@@ -28,6 +35,90 @@ const st = {
 const SESSION_KEY = 'tgUserSession';   // окремо від решти: це повний доступ до акаунту
 const saveCfg = async (patch) => { Object.assign(st.cfg, patch); await chrome.storage.local.set({ [KEY]: st.cfg }); };
 
+// ───────────────────────── Шаблони ─────────────────────────
+const templates = () => st.cfg.templates;
+const tplById = (id) => templates().find(t => t.id === id);
+const tplForType = (type) => tplById(st.cfg.tplFor[type]) || templates().find(t => t.type === type) || templates()[0];
+const curTpl = () => tplById(st.tplId) || tplForType(st.type);
+async function useTpl(id) {
+  st.tplId = id;
+  st.captionEdited = false;
+  await saveCfg({ tplFor: { ...st.cfg.tplFor, [st.type]: id } });
+}
+async function saveTpl(id, patch) {
+  await saveCfg({ templates: templates().map(t => t.id === id ? { ...t, ...patch } : t) });
+}
+async function newTpl(from) {
+  const base = from || curTpl();
+  const t = { id: 't' + Date.now().toString(36), name: from ? base.name + ' (копія)' : 'Мій шаблон', type: st.type, text: base.text };
+  await saveCfg({ templates: [...templates(), t] });
+  await useTpl(t.id);
+  return t;
+}
+async function dropTpl(id) {
+  const t = tplById(id);
+  if (!t || t.builtin) return;
+  const tplFor = Object.fromEntries(Object.entries(st.cfg.tplFor).filter(([, v]) => v !== id));
+  await saveCfg({ templates: templates().filter(x => x.id !== id), tplFor });
+  if (st.tplId === id) st.tplId = tplForType(st.type).id;
+  st.captionEdited = false;
+}
+function migrateTemplates(c) {
+  if (!Array.isArray(c.templates) || !c.templates.length) c.templates = BUILTIN_TPL.map(t => ({ ...t }));
+  for (const b of BUILTIN_TPL) if (!c.templates.some(t => t.id === b.id)) c.templates.push({ ...b });
+  // шаблон зі старої версії (один на все) стає «Мій шаблон»
+  if (c.template && c.template !== OLD_DEFAULT && !c.templates.some(t => t.id === 'mine')) {
+    c.templates.push({ id: 'mine', name: 'Мій шаблон', type: 'any', text: c.template });
+    c.tplFor = { ...(c.tplFor || {}), [c.type || 'game']: 'mine' };
+  }
+  delete c.template;
+  c.tplFor = c.tplFor || {};
+  return c;
+}
+
+// ───────────────────────── Свої сайти пошуку ─────────────────────────
+function migrateSites(c) {
+  const list = Array.isArray(c.sites) ? c.sites : [];
+  for (const p of SDSites.PRESETS) if (!list.some(x => x.id === p.id)) list.push({ ...p, on: true, builtin: true });
+  c.sites = list;
+  return c;
+}
+const siteOrigin = (site) => { try { return new URL(site.url.replace('{q}', 'x')).origin + '/*'; } catch (_) { return ''; } };
+const sitesFor = (type) => st.cfg.sites.filter(x => x.on && (x.types || []).includes(type) && siteOrigin(x));
+
+async function siteSearch(site, q) {
+  const url = site.url.replace('{q}', enc(q));
+  let items = null;
+  try {
+    const r = await fetch(url, { credentials: 'include' });
+    const html = await r.text();
+    // прибираємо скрипти й inline-обробники: нам потрібна лише розмітка, і так CSP не сварить
+    const clean = html.replace(/<script[\s\S]*?<\/script>/gi, '').replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+    if (r.ok && !SDSites.isChallenge(html)) items = SDSites.parse(new DOMParser().parseFromString(clean, 'text/html'), url, { linkMatch: site.linkMatch || '' });
+  } catch (_) {}
+  // сайт за Cloudflare — шукаємо через фонову вкладку
+  if (items === null) items = await send('siteSearchTab', { url, linkMatch: site.linkMatch || '' });
+  const ql = q.toLowerCase();
+  return items
+    .sort((a, b) => (b.title.toLowerCase().includes(ql) ? 1 : 0) - (a.title.toLowerCase().includes(ql) ? 1 : 0))
+    .slice(0, 6)
+    .map(x => ({ src: site.name, title: x.title, img: x.img, year: yearOf(x.title), more: x.href ? () => sitePageInfo(x.href) : null }));
+}
+
+// рік і короткий опис зі сторінки фільму (якщо сайт віддає її без перевірки)
+async function sitePageInfo(href) {
+  const r = await fetch(href, { credentials: 'include' });
+  const html = await r.text();
+  if (!r.ok || SDSites.isChallenge(html)) return {};
+  const d = new DOMParser().parseFromString(html.replace(/<script[\s\S]*?<\/script>/gi, '').replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, ''), 'text/html');
+  const meta = (sel) => d.querySelector(sel)?.getAttribute('content') || '';
+  const desc = meta('meta[property="og:description"]') || meta('meta[name="description"]');
+  const head = [d.querySelector('h1')?.textContent, d.title, meta('meta[property="og:title"]')].join(' ');
+  // SEO-описи на кшталт «дивитися онлайн, трейлер» — не опис, пропускаємо
+  const seo = /дивитис|смотреть|онлайн|online|трейлер|безкоштовно|бесплатно|в хорошій якості|HD/i.test(desc);
+  return { year: yearOf(head) || yearOf(desc), about: seo ? '' : firstSentence(desc) };
+}
+
 // ───────────────────────── Пошук постерів ─────────────────────────
 const enc = encodeURIComponent;
 async function getJSON(url, opts) {
@@ -36,7 +127,20 @@ async function getJSON(url, opts) {
   return r.json();
 }
 const yearOf = (s) => (String(s || '').match(/\b(18|19|20)\d{2}\b/) || [''])[0];
-const firstSentence = (s) => { s = String(s || '').trim(); const m = s.match(/^.{20,280}?[.!?](\s|$)/); return (m ? m[0] : s.slice(0, 280)).trim(); };
+// перше речення, не обриваючи на скороченнях на кшталт «англ.», «р.», «т. ч.»
+const ABBR = /(?:^|[\s(])(?:англ|укр|рос|нім|франц|яп|лат|досл|букв|прибл|тис|млн|млрд|ст|р|рр|т|ч|ін|ім|св|напр|див|Mr|Dr|St|vs|etc)\.$/i;
+function firstSentence(s) {
+  s = String(s || '').replace(/\s+/g, ' ').trim();
+  const re = /[.!?…](?=\s+[«"„A-ZА-ЯІЇЄҐ0-9]|$)/g;
+  let m;
+  while ((m = re.exec(s))) {
+    const end = m.index + 1;
+    if (end < 20 || ABBR.test(s.slice(Math.max(0, end - 12), end))) continue;
+    if (end > 300) break;
+    return s.slice(0, end);
+  }
+  return s.length > 300 ? s.slice(0, 297).replace(/\s+\S*$/, '') + '…' : s;
+}
 const cleanTitle = (t) => String(t || '').replace(/\s*\([^)]*\)\s*$/, '').trim();
 
 async function steam(q) {
@@ -59,10 +163,16 @@ async function wiki(q, lang, suffix) {
     + '&exsentences=2&exlimit=max&piprop=thumbnail&pithumbsize=900&pilicense=any';
   const pages = Object.values((await getJSON(url)).query?.pages || {}).sort((a, b) => a.index - b.index);
   const ql = q.toLowerCase();
-  return pages.filter(p => p.thumbnail?.source && !/\.svg/i.test(p.thumbnail.source))
-    // сторінка з назвою, схожою на запит, — вище (а не «Список нагород…»)
-    .sort((a, b) => (b.title.toLowerCase().includes(ql) ? 1 : 0) - (a.title.toLowerCase().includes(ql) ? 1 : 0))
-    .slice(0, 4)
+  const kw = suffix.split(' ')[0].toLowerCase();
+  // сторінка самого фільму чи гри — вище; «Список нагород…», люди й категорії — геть
+  const score = (p) => {
+    const t = cleanTitle(p.title).toLowerCase();
+    const ex = (p.extract || '').toLowerCase();
+    return (t === ql ? 4 : t.includes(ql) ? 2 : 0) + (kw && ex.includes(kw) ? 1 : 0) - (/^(список|list of|категорія|category)/i.test(t) ? 3 : 0);
+  };
+  const good = pages.filter(p => p.thumbnail?.source && !/\.svg/i.test(p.thumbnail.source)).map(p => ({ p, sc: score(p) })).filter(x => x.sc > 0);
+  return good.sort((a, b) => b.sc - a.sc || a.p.index - b.p.index).map(x => x.p)
+    .slice(0, 3)
     .map(p => ({ src: `Вікіпедія ${lang}`, title: cleanTitle(p.title), img: p.thumbnail.source, year: yearOf(p.extract), about: firstSentence(p.extract) }));
 }
 
@@ -87,25 +197,43 @@ async function tmdb(q, kind) {
   }));
 }
 
+// порядок = порядок показу: головне джерело, далі українські сайти (ss), далі Вікіпедія
 const PROVIDERS = {
-  game:   (q) => [steam(q), wiki(q, 'uk', 'відеогра'), wiki(q, 'en', 'video game')],
-  movie:  (q) => [tmdb(q, 'movie'), wiki(q, 'uk', 'фільм'), wiki(q, 'en', 'film')],
-  series: (q) => [tmdb(q, 'tv'), wiki(q, 'uk', 'серіал'), itunesTv(q), wiki(q, 'en', 'TV series')],
-  other:  (q) => [wiki(q, 'uk', ''), wiki(q, 'en', '')]
+  game:   (q, ss) => [steam(q), ...ss, wiki(q, 'uk', 'відеогра'), wiki(q, 'en', 'video game')],
+  movie:  (q, ss) => [tmdb(q, 'movie'), ...ss, wiki(q, 'uk', 'фільм'), wiki(q, 'en', 'film')],
+  series: (q, ss) => [tmdb(q, 'tv'), ...ss, wiki(q, 'uk', 'серіал'), itunesTv(q), wiki(q, 'en', 'TV series')],
+  other:  (q, ss) => [...ss, wiki(q, 'uk', ''), wiki(q, 'en', '')]
 };
 
 async function search() {
   const q = st.title.trim();
   if (!q) { toast('Напиши назву'); $('#title')?.focus(); return; }
+  // дозвіл на сайти пошуку просимо одразу, поки триває клік
+  let sites = sitesFor(st.type);
+  if (sites.length) {
+    const origins = [...new Set(sites.map(siteOrigin))];
+    const ok = await chrome.permissions.contains({ origins }) || await chrome.permissions.request({ origins }).catch(() => false);
+    if (!ok) { sites = []; toast('Без дозволу на сайти шукаю лише у Steam, Вікіпедії й TMDB', { ms: 5000 }); }
+  }
   st.searching = true; st.results = []; st.searchedFor = q;
+  if (st.picked && !st.picked.own) st.picked = null;   // свій постер лишаємо, знайдений — замінимо новим
+  const run = (st.searchRun = (st.searchRun || 0) + 1);   // новий пошук скасовує показ старого
   renderResults();
-  const settled = await Promise.allSettled(PROVIDERS[st.type](q));
   const seen = new Set();
-  st.results = settled.flatMap(x => x.status === 'fulfilled' ? x.value : []).filter(x => !seen.has(x.img) && seen.add(x.img));
-  const errs = settled.filter(x => x.status === 'rejected').map(x => x.reason?.message);
+  const errs = [];
+  // результати з’являються, щойно відповів кожен сайт, — не чекаємо найповільнішого
+  const jobs = PROVIDERS[st.type](q, sites.map(x => siteSearch(x, q))).map((p, order) => Promise.resolve(p).then(async (items) => {
+    if (run !== st.searchRun) return;
+    for (const it of items) { if (seen.has(it.img)) continue; seen.add(it.img); it.order = order; st.results.push(it); }
+    st.results.sort((x, y) => x.order - y.order);
+    if (st.results.length && !st.picked) await pick(st.results[0], { auto: true });
+    renderResults();
+  }, (e) => { errs.push(e?.message || String(e)); }));
+  await Promise.all(jobs);
+  if (run !== st.searchRun) return;
   st.searching = false;
   if (errs.length && !st.results.length) toast('Пошук не вдався: ' + errs.join(', '), { kind: 'err', ms: 7000 });
-  if (st.results.length && !(st.picked && st.picked.own)) await pick(st.results[0], { auto: true });
+  else if (errs.length) console.warn('SideDeck: частина пошуку не вдалась', errs);
   renderResults();
   renderPreview();
 }
@@ -115,7 +243,16 @@ async function pick(item, { auto = false } = {}) {
   if (!auto && item.title && !item.own) { st.title = item.title; const t = $('#title'); if (t) t.value = item.title; }
   if (item.more && !item.loaded) {
     item.loaded = true;
-    try { Object.assign(item, await item.more()); } catch (_) {}
+    try { const extra = await item.more(); for (const k of ['year', 'about']) if (extra[k]) item[k] = extra[k]; } catch (_) {}
+  }
+  // рік чи опис бракує — беремо в іншого джерела з тією самою назвою (напр. постер із kino-teatr, рік із Вікіпедії)
+  if (!item.year || !item.about) {
+    const key = cleanTitle(item.title).toLowerCase();
+    for (const o of st.results) {
+      if (o === item || cleanTitle(o.title).toLowerCase() !== key) continue;
+      if (!item.year && o.year) item.year = o.year;
+      if (!item.about && o.about) item.about = o.about;
+    }
   }
   renderResults();
   renderPreview();
@@ -125,8 +262,30 @@ async function pick(item, { auto = false } = {}) {
 function ownImage(file) {
   if (!file || !/^image\//.test(file.type)) { toast('Це не картинка', { kind: 'err' }); return; }
   if (file.size > 10 * 1024 * 1024) { toast('Картинка завелика — до 10 МБ', { kind: 'err' }); return; }
-  pick({ own: true, src: 'Свій', title: '', img: URL.createObjectURL(file), file });
+  pick({ own: true, src: 'Свій', title: '', img: URL.createObjectURL(file), file, year: st.picked?.year, about: st.picked?.about });
 }
+// Перетягування: файл із комп'ютера або картинка з іншої вкладки
+let dragDepth = 0;
+const dragKind = (e) => { const t = [...(e.dataTransfer?.types || [])]; return t.includes('Files') || t.includes('text/uri-list') || t.includes('text/html'); };
+addEventListener('dragenter', (e) => { if (!dragKind(e)) return; e.preventDefault(); dragDepth++; document.body.classList.add('dropping'); });
+addEventListener('dragover', (e) => { if (!dragKind(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; });
+addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; document.body.classList.remove('dropping'); } });
+addEventListener('drop', async (e) => {
+  if (!dragKind(e)) return;
+  e.preventDefault();
+  dragDepth = 0; document.body.classList.remove('dropping');
+  const dt = e.dataTransfer;
+  const f = [...dt.files].find(x => /^image\//.test(x.type));
+  if (f) { ownImage(f); return; }
+  let url = '';
+  const html = dt.getData('text/html');
+  if (html) url = new DOMParser().parseFromString(html, 'text/html').querySelector('img')?.getAttribute('src') || '';
+  if (!url) url = (dt.getData('text/uri-list') || dt.getData('text/plain') || '').split(/\r?\n/).map(x => x.trim()).find(x => /^(https?:|data:image\/)/i.test(x)) || '';
+  if (!url) { toast('Тут немає картинки — перетягни файл або саму картинку з сайту', { kind: 'err' }); return; }
+  if (url.startsWith('data:image/')) { const b = await (await fetch(url)).blob(); ownImage(new File([b], 'poster.' + (b.type.split('/')[1] || 'png'), { type: b.type })); return; }
+  pick({ own: true, src: 'Перетягнуто', title: '', img: url, year: st.picked?.year, about: st.picked?.about });
+  toast('Постер поставлено', { kind: 'ok' });
+});
 addEventListener('paste', (e) => {
   const f = [...(e.clipboardData?.files || [])].find(x => /^image\//.test(x.type));
   if (f) { e.preventDefault(); ownImage(f); toast('Постер вставлено з буфера', { kind: 'ok' }); }
@@ -152,7 +311,7 @@ function buildCaption() {
     emoji: t.emoji, action: t.action, title: esc(st.title.trim()), year: p.year || '',
     date: fmtDate(st.date), time: st.time, note: esc(st.note.trim()), about: esc(p.about || ''), link: esc(normLink(st.link))
   };
-  let tpl = st.cfg.template || DEFAULT_TEMPLATE;
+  let tpl = curTpl().text || '';
   if (st.cfg.about && !tpl.includes('{about}')) tpl = tpl.replace('\n', '\n\n<i>{about}</i>\n');
   const lines = tpl.split('\n').map(line => {
     const had = /\{\w+\}/.test(line);
@@ -160,7 +319,9 @@ function buildCaption() {
     let out = line
       .replace(/\s*\(\{(\w+)\}\)/g, (m, k) => (k in vars && !vars[k]) ? ((empty = true), '') : m)
       .replace(/\{(\w+)\}/g, (m, k) => !(k in vars) ? m : vars[k] || ((empty = true), ''));
-    // рядок, у якому лишились тільки смайли й розділові знаки, бо змінна порожня, — прибираємо
+    // рядок без примітки, опису чи посилання прибираємо цілком («🔴 Приєднуйтесь:» без адреси нікому не треба);
+    // інші — якщо лишились тільки смайли й розділові знаки
+    if (['note', 'about', 'link'].some(k => line.includes(`{${k}}`) && !vars[k])) return null;
     if (had && empty && !/[\p{L}\p{N}]/u.test(out.replace(/<[^>]*>/g, ''))) return null;
     return out;
   }).filter(x => x !== null);
@@ -264,7 +425,19 @@ async function userClient() {
   } catch (e) { throw new Error(userErr(e)); }
 }
 
+// картинку з довільного сайту завантажуємо лише з дозволом на цей сайт (питаємо в момент кліку)
+async function ensureImageAccess() {
+  const p = st.picked;
+  if (!p || p.file) return;
+  let origin;
+  try { origin = new URL(p.shown || p.img).origin + '/*'; } catch (_) { return; }
+  if (!/^https?:/.test(origin)) return;
+  if (await chrome.permissions.contains({ origins: [origin] })) return;
+  await chrome.permissions.request({ origins: [origin] }).catch(() => false);
+}
+
 async function sendPost() {
+  await ensureImageAccess();
   const caption = st.caption;
   if (!ready()) { toast('Спочатку налаштуй, куди публікувати: ⚙ Налаштування', { kind: 'err' }); openCfg(true); return; }
   if (textLen(caption) > (st.picked ? CAPTION_MAX : 4096)) { toast('Текст задовгий для Telegram', { kind: 'err' }); return; }
@@ -290,7 +463,7 @@ async function sendPost() {
     const base = { chat_id: st.cfg.chat.trim(), parse_mode: 'HTML', disable_notification: st.cfg.silent || undefined };
     let msg;
     if (st.picked) {
-      let blob = st.picked.file || null;
+      let blob = st.picked.file || null;   // бот: якщо картинку не взяти, Telegram сам завантажить її за посиланням
       if (!blob) {
         try {
           const r = await fetch(st.picked.shown || st.picked.img);
@@ -335,8 +508,14 @@ function renderForm() {
 
   fill($('#form'),
     h('div.field', h('div.types', ...Object.entries(TYPES).map(([id, t]) => h('button.chip' + (st.type === id ? '.sel' : ''), {
-      on: { click: () => { st.type = id; renderForm(); renderPreview(); if (st.searchedFor) search(); } }
+      on: { click: () => { st.type = id; st.tplId = tplForType(id).id; st.captionEdited = false; renderForm(); renderPreview(); if (st.searchedFor) search(); } }
     }, t.name)))),
+    h('div.field', h('label', 'Шаблон'), h('div.types.tpl-chips',
+      ...[...templates()].sort((a, b) => (b.type === st.type) - (a.type === st.type)).map(t => h('button.chip' + (curTpl().id === t.id ? '.sel' : ''), {
+        title: 'Використати цей шаблон', on: { click: async () => { await useTpl(t.id); renderForm(); renderPreview(); } }
+      }, t.name)),
+      h('button.chip', { title: 'Редагувати шаблони', on: { click: () => { st.editTpl = curTpl().id; openCfg(true); $('#tpl-editor')?.scrollIntoView({ behavior: 'smooth' }); } } }, '✏ Змінити'),
+      h('button.chip', { title: 'Новий шаблон на основі поточного', on: { click: async () => { const t = await newTpl(); st.editTpl = t.id; renderForm(); renderPreview(); openCfg(true); $('#tpl-editor')?.scrollIntoView({ behavior: 'smooth' }); } } }, '＋ Новий'))),
     h('div.field', h('label', 'Що'), h('div.search-row', title, h('button.btn.primary', { on: { click: search } }, '🔍 Знайти постер'))),
     h('div.when',
       h('div.field', h('label', 'Дата'), date),
@@ -359,15 +538,15 @@ function renderResults() {
   const urlBtn = h('button.btn', '🔗 За посиланням');
   urlBtn.onclick = () => {
     const u = prompt('Посилання на картинку (jpg, png, webp):');
-    if (u && /^https?:\/\//i.test(u.trim())) pick({ own: true, src: 'Посилання', title: '', img: u.trim() });
+    if (u && /^https?:\/\//i.test(u.trim())) pick({ own: true, src: 'Посилання', title: '', img: u.trim(), year: st.picked?.year, about: st.picked?.about });
   };
   const tools = h('div.row', { style: { flexWrap: 'wrap', marginTop: '12px' } },
     h('button.btn', { on: { click: () => file.click() } }, '📁 Свій постер'), urlBtn,
     st.picked ? h('button.btn', { on: { click: () => { st.picked = null; renderResults(); renderPreview(); } } }, 'Без картинки') : null,
-    h('span.hint', 'або вставити картинку Ctrl+V'), file);
+    h('span.hint', 'або перетягни картинку сюди чи встав Ctrl+V'), file);
 
-  if (st.searching) { fill(box, h('h3', 'Постери'), h('div.empty', h('span.spin'), 'Шукаю постери…'), tools); return; }
-  if (!st.searchedFor) { fill(box, h('h3', 'Постери'), h('div.empty', 'Напиши назву і натисни «Знайти постер»: шукаю у Steam, Вікіпедії', st.cfg.tmdbKey ? ', TMDB' : '', ' та Apple TV.'), tools); return; }
+  if (st.searching && !st.results.length) { fill(box, h('h3', 'Постери'), h('div.empty', h('span.spin'), 'Шукаю постери…'), tools); return; }
+  if (!st.searchedFor) { fill(box, h('h3', 'Постери'), h('div.empty', 'Напиши назву і натисни «Знайти постер»: шукаю у Steam, Вікіпедії', st.cfg.tmdbKey ? ', TMDB' : '', ', Apple TV', sitesFor(st.type).length ? ' та на ' + sitesFor(st.type).map(x => x.name).join(', ') : '', '. Або просто перетягни картинку сюди.'), tools); return; }
   if (!st.results.length) {
     fill(box, h('h3', 'Постери'), h('div.empty', `Нічого не знайшов для «${st.searchedFor}». Спробуй назву англійською, інший тип або свій постер.`), tools);
     return;
@@ -379,11 +558,12 @@ function renderResults() {
     img.onload = () => { it.shown = img.src; if (img.naturalWidth > img.naturalHeight * 1.2) btn.classList.add('wide'); if (st.picked === it) renderPreview(); };
     img.onerror = () => {
       if (it.fallback && img.src !== it.fallback) { img.src = it.fallback; btn.classList.add('wide'); }
-      else { btn.remove(); st.results = st.results.filter(x => x !== it); if (st.picked === it) pick(st.results[0] || null); }
+      else { btn.remove(); st.results = st.results.filter(x => x !== it); if (st.picked === it) { if (st.results[0]) pick(st.results[0], { auto: true }); else { st.picked = null; renderPreview(); } } }
     };
     return btn;
   };
-  fill(box, h('h3', `Постери для «${st.searchedFor}»`), h('div.posters', ...st.results.map(card)), tools);
+  fill(box, h('h3', `Постери для «${st.searchedFor}»`), h('div.posters', ...st.results.map(card)),
+    st.searching ? h('div.hint', { style: { marginTop: '10px' } }, h('span.spin'), 'Ще шукаю на інших сайтах…') : null, tools);
 }
 
 function renderPreview() {
@@ -483,20 +663,74 @@ function botSection(c) {
     out];
 }
 
-function commonSection(c) {
-  const tmdbKey = h('input.inp', { type: 'password', value: c.tmdbKey, placeholder: 'необов’язково', spellcheck: false });
-  tmdbKey.onchange = () => saveCfg({ tmdbKey: tmdbKey.value.trim() });
-  const tpl = h('textarea.inp', { rows: 7, value: c.template, spellcheck: false, style: { fontFamily: 'ui-monospace, Consolas, monospace', fontSize: '13px' } });
-  tpl.oninput = () => { saveCfg({ template: tpl.value }); st.captionEdited = false; renderPreview(); };
-  return [
-    h('h3', { style: { marginTop: '18px' } }, 'Шаблон поста'),
+function templateEditor() {
+  const t = tplById(st.editTpl) || curTpl();
+  st.editTpl = t.id;
+  const name = h('input.inp', { value: t.name, maxlength: 40 });
+  name.onchange = async () => { await saveTpl(t.id, { name: name.value.trim() || t.name }); renderForm(); renderCfg(); };
+  const type = h('select.inp', ...[['any', 'Будь-який'], ...Object.entries(TYPES).map(([k, v]) => [k, v.name])].map(([k, l]) => h('option', { value: k }, l)));
+  type.value = t.type || 'any';
+  type.onchange = async () => { await saveTpl(t.id, { type: type.value }); renderForm(); };
+  const tpl = h('textarea.inp', { rows: 8, value: t.text, spellcheck: false, style: { fontFamily: 'ui-monospace, Consolas, monospace', fontSize: '13px' } });
+  tpl.oninput = async () => { await saveTpl(t.id, { text: tpl.value }); if (curTpl().id === t.id) { st.captionEdited = false; renderPreview(); } };
+  const builtin = BUILTIN_TPL.find(x => x.id === t.id);
+  return h('div#tpl-editor',
+    h('h3', { style: { marginTop: '18px' } }, 'Шаблони постів'),
+    h('div.types', { style: { marginBottom: '10px' } }, ...templates().map(x => h('button.chip' + (x.id === t.id ? '.sel' : ''), { on: { click: () => { st.editTpl = x.id; renderCfg(); } } }, x.name)),
+      h('button.chip', { on: { click: async () => { const n = await newTpl(); st.editTpl = n.id; renderForm(); renderPreview(); renderCfg(); } } }, '＋ Новий')),
+    h('div.when', h('div.field', h('label', 'Назва'), name), h('div.field', h('label', 'Для якого типу'), type)),
     h('div.field', tpl,
       h('div.hint.vars', 'Змінні (клік — вставити): ', ...Object.entries(VARS).map(([k, d]) => h('code', { title: d, on: { click: () => {
         const v = `{${k}}`; const a = tpl.selectionStart ?? tpl.value.length;
         tpl.setRangeText(v, a, tpl.selectionEnd ?? a, 'end'); tpl.focus(); tpl.dispatchEvent(new Event('input'));
       } } }, `{${k}}`), ' ')),
-      h('div.hint', 'Розмітка Telegram: <b>жирний</b>, <i>курсив</i>, <u>підкреслений</u>, <a href="…">посилання</a>, <tg-spoiler>спойлер</tg-spoiler>. Рядок зникає, якщо його змінна порожня.'),
-      h('div.row', { style: { marginTop: '6px' } }, h('button.btn', { on: { click: () => { tpl.value = DEFAULT_TEMPLATE; tpl.dispatchEvent(new Event('input')); } } }, 'Шаблон за замовчуванням'))),
+      h('div.hint', 'Розмітка Telegram: <b>жирний</b>, <i>курсив</i>, <u>підкреслений</u>, <a href="…">посилання</a>, <tg-spoiler>спойлер</tg-spoiler>. Рядок зникає, якщо його змінна порожня.')),
+    h('div.row', { style: { flexWrap: 'wrap' } },
+      h('button.btn', { on: { click: async () => { await useTpl(t.id); renderForm(); renderPreview(); toast(`Шаблон «${t.name}» вибрано`); } } }, 'Використати'),
+      h('button.btn', { on: { click: async () => { const n = await newTpl({ ...t }); st.editTpl = n.id; renderForm(); renderPreview(); renderCfg(); } } }, 'Копія'),
+      builtin ? h('button.btn', { on: { click: async () => { await saveTpl(t.id, { name: builtin.name, text: builtin.text, type: builtin.type }); st.captionEdited = false; renderForm(); renderPreview(); renderCfg(); } } }, 'Скинути до початкового') : null,
+      !t.builtin ? h('button.btn.danger', { on: { click: async () => { await dropTpl(t.id); st.editTpl = curTpl().id; renderForm(); renderPreview(); renderCfg(); } } }, 'Видалити') : null));
+}
+
+function sitesEditor() {
+  const typeChip = (site, k) => h('button.chip' + ((site.types || []).includes(k) ? '.sel' : ''), {
+    on: { click: async () => { const ty = new Set(site.types || []); ty.has(k) ? ty.delete(k) : ty.add(k); await saveSite(site.id, { types: [...ty] }); renderCfg(); } }
+  }, TYPES[k].name);
+  const saveSite = (id, patch) => saveCfg({ sites: st.cfg.sites.map(x => x.id === id ? { ...x, ...patch } : x) });
+  const rows = st.cfg.sites.map(site => h('div.site-row',
+    h('span.sw', h('input', { type: 'checkbox', checked: !!site.on, on: { change: async e => { await saveSite(site.id, { on: e.target.checked }); renderCfg(); } } }), h('i')),
+    h('div.grow', h('b', site.name), h('div.hint', { style: { wordBreak: 'break-all' } }, site.url),
+      h('div.types', { style: { marginTop: '4px' } }, ...Object.keys(TYPES).map(k => typeChip(site, k)))),
+    site.builtin ? null : h('button.mini', { title: 'Прибрати сайт', on: { click: async () => { await saveCfg({ sites: st.cfg.sites.filter(x => x.id !== site.id) }); renderCfg(); } } }, '✕')));
+  const name = h('input.inp', { placeholder: 'Назва, напр. MySite' });
+  const url = h('input.inp', { placeholder: 'https://сайт/search?q={q}', spellcheck: false });
+  const add = async () => {
+    const u = url.value.trim();
+    if (!/^https?:\/\//i.test(u) || !u.includes('{q}')) { toast('Потрібна адреса сторінки пошуку з {q} на місці назви', { kind: 'err', ms: 6000 }); return; }
+    const host = new URL(u.replace('{q}', 'x')).hostname;
+    const origin = new URL(u.replace('{q}', 'x')).origin + '/*';
+    const ok = await chrome.permissions.request({ origins: [origin] }).catch(() => false);
+    if (!ok) { toast('Без дозволу на цей сайт SideDeck не зможе на ньому шукати', { kind: 'err' }); return; }
+    await saveCfg({ sites: [...st.cfg.sites, { id: 's' + Date.now().toString(36), name: name.value.trim() || host, url: u, types: [st.type === 'game' ? 'game' : st.type], on: true }] });
+    toast(`Сайт ${host} додано`, { kind: 'ok' });
+    renderCfg();
+  };
+  return h('div',
+    h('h3', { style: { marginTop: '18px' } }, 'Сайти для пошуку постерів'),
+    h('p.hint', 'Крім Steam, Вікіпедії й TMDB, SideDeck шукає постери на цих сайтах для вибраних типів. Якщо сайт ховається за перевіркою Cloudflare, пошук іде через фонову вкладку; коли сайт попросить натиснути «Я людина», вкладка з’явиться — натисни, і пошук продовжиться.'),
+    ...rows,
+    h('div.field', { style: { marginTop: '10px' } }, h('label', 'Додати свій сайт'),
+      h('div.when', name, url),
+      h('div.hint', 'Відкрий пошук на сайті, знайди будь-що, скопіюй адресу сторінки результатів і заміни слово пошуку на {q}.'),
+      h('div.row', { style: { marginTop: '6px' } }, h('button.btn', { on: { click: add } }, 'Додати сайт'))));
+}
+
+function commonSection(c) {
+  const tmdbKey = h('input.inp', { type: 'password', value: c.tmdbKey, placeholder: 'необов’язково', spellcheck: false });
+  tmdbKey.onchange = () => saveCfg({ tmdbKey: tmdbKey.value.trim() });
+  return [
+    templateEditor(),
+    sitesEditor(),
     h('h3', { style: { marginTop: '18px' } }, 'Кращі постери фільмів (необов’язково)'),
     h('div.field', tmdbKey, h('div.hint', 'Безкоштовний ключ TMDB дає постери й описи фільмів і серіалів українською: ',
       h('a', { href: 'https://www.themoviedb.org/settings/api', target: '_blank' }, 'themoviedb.org → Settings → API'), '. Без ключа шукаю у Вікіпедії.'))
@@ -616,9 +850,11 @@ async function init() {
   st.settings = await SD.loadSettings();
   applyTheme(st.settings);
   const o = await chrome.storage.local.get([KEY, 'twitchAuth']);
-  st.cfg = { ...CFG_DEFAULTS, ...(o[KEY] || {}) };
+  st.cfg = migrateSites(migrateTemplates({ ...CFG_DEFAULTS, ...(o[KEY] || {}) }));
+  await chrome.storage.local.set({ [KEY]: st.cfg });
   st.login = o.twitchAuth?.login || '';
   st.type = st.cfg.type || 'game';
+  st.tplId = tplForType(st.type).id;
   st.time = st.cfg.time || '20:00';
   st.link = st.cfg.link || suggestLinks()[0] || '';
   $('#cfg-btn').onclick = () => openCfg();

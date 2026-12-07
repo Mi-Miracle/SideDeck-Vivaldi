@@ -1,7 +1,7 @@
 // SideDeck для Vivaldi — service worker.
 // Бічна панель, групи вкладок і месенджери тепер вбудовані у Vivaldi, тож тут лишилось тільки те,
 // чого у браузера немає: вхід у Twitch, модерація через Helix, сповіщення, автозбір балів і дропів.
-importScripts('../lib/defaults.js', '../lib/sounds.js', 'eventsub.js');
+importScripts('../lib/defaults.js', '../lib/sounds.js', '../lib/sitesearch.js', 'eventsub.js');
 
 // ───────────────────────── Вхід у Twitch ─────────────────────────
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -165,6 +165,7 @@ async function ensureOffscreen() {
 }
 
 const sfxLast = {};
+let muteTabsUntil = 0;
 // Налаштування сповіщень конкретного сайту: { key, on, tone }. key — для свого звуку ('site:<key>')
 function siteConf(so, host) {
   const preset = SDSFX.siteKey(host);
@@ -179,6 +180,7 @@ async function sfx(ev, { force = false, host = '', tone = '' } = {}) {
   const now = Date.now();
   // перемикання вкладки одразу після відкриття/закриття не озвучуємо — інакше два звуки поспіль
   if (ev === 'tabSwitch' && now - (sfxLast.tabOC || 0) < 300) return;
+  if ((ev === 'tabOpen' || ev === 'tabClose' || ev === 'tabSwitch') && now < muteTabsUntil) return;   // службові вкладки SideDeck
   if (ev === 'tabOpen' || ev === 'tabClose') sfxLast.tabOC = now;
   const gap = ev === 'site' ? 4000 : 70;   // сайт часто шле кілька сповіщень підряд — граємо один раз
   const lastKey = ev === 'site' ? 'site:' + host : ev;
@@ -221,7 +223,7 @@ chrome.downloads.onChanged.addListener((d) => { if (d.state && d.state.current =
 const hostOf = (url) => { try { return new URL(url).hostname; } catch (_) { return ''; } };
 const titleCount = (t) => { const m = /[([](\d{1,4})\+?[)\]]/.exec(t || ''); return m ? Number(m[1]) : 0; };
 chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
-  if (info.title === undefined || !/^https?:/.test(tab.url || '')) return;
+  if (info.title === undefined || !/^https?:/.test(tab.url || '') || Date.now() < muteTabsUntil) return;
   const n = titleCount(info.title);
   const h = hostOf(tab.url);
   const key = 'tc:' + tabId;
@@ -261,6 +263,42 @@ async function syncPageSfx() {
 }
 chrome.permissions.onAdded.addListener(syncPageSfx);
 chrome.permissions.onRemoved.addListener(syncPageSfx);
+
+// ───────────────────────── Пошук постерів на сайтах через фонову вкладку ─────────────────────────
+// Коли сайт ховається за перевіркою Cloudflare, звичайний запит не проходить. Тоді відкриваємо
+// пошук у фоновій вкладці (там працюють cookies браузера), чекаємо результатів і закриваємо її.
+// Якщо сайт просить натиснути «Я людина» — показуємо вкладку, натиснути має сама людина.
+async function siteSearchTab({ url, linkMatch = '', timeout = 25000 }) {
+  muteTabsUntil = Date.now() + 2000;
+  const tab = await chrome.tabs.create({ url, active: false });
+  const started = Date.now();
+  let shown = false;
+  try {
+    while (Date.now() - started < timeout) {
+      await sleep(900);
+      let t;
+      try { t = await chrome.tabs.get(tab.id); } catch (_) { throw new Error('Вкладку пошуку закрито'); }
+      if (t.status !== 'complete') continue;
+      const [r] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['lib/sitesearch.js'] }).then(() =>
+        chrome.scripting.executeScript({ target: { tabId: tab.id }, func: (lm) => ({ items: SDSites.parse(document, location.href, { linkMatch: lm }), challenge: SDSites.isChallenge(document.documentElement.outerHTML.slice(0, 20000)) }), args: [linkMatch] })
+      ).catch(() => [null]);
+      const res = r && r.result;
+      if (res && res.items.length) return res.items;
+      if (res && res.challenge && !shown && Date.now() - started > 5000) {
+        // автоматично не пройшло — просимо людину натиснути перевірку
+        shown = true;
+        timeout += 60000;
+        await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
+        chrome.notifications.create('sitechk|' + Date.now(), { type: 'basic', iconUrl: 'icons/128.png', title: 'Сайт просить перевірку', message: `${new URL(url).hostname}: підтверди «Я людина» у вкладці — пошук продовжиться сам.`, silent: true });
+      }
+      if (res && !res.challenge && Date.now() - started > 8000) return [];   // сторінка відкрилась, але постерів нема
+    }
+    throw new Error(`${new URL(url).hostname} не відповів вчасно`);
+  } finally {
+    muteTabsUntil = Date.now() + 1500;
+    chrome.tabs.remove(tab.id).catch(() => {});
+  }
+}
 
 // ───────────────────────── Автооновлення з GitHub ─────────────────────────
 // Папка розширення — клон репозиторію. Завдання Windows (updater/install.cmd) робить git pull,
@@ -417,6 +455,7 @@ const handlers = {
   redirectUrl: () => chrome.identity.getRedirectURL(),
   testSound: () => ding(true),
   sfxTest: (m) => sfx(m.ev, { force: true, host: m.host || '' }),
+  siteSearchTab: (m) => siteSearchTab(m),
   siteNotify: (m, sender) => { const u = sender.tab?.url || sender.url; if (u) sfx('site', { host: hostOf(u) }); },
   updCheck: () => updCheck(),
   mentionDing: (m) => { ding(false); petEvent(m.kind || 'mention', m.text || 'Тебе згадали в чаті! 👀'); },
